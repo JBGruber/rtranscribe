@@ -4,7 +4,9 @@
 # published under https://huggingface.co/handy-computer. Sizes and word error
 # rates are the values upstream publishes in docs/models/, and `family` is the
 # transcribe.cpp architecture name (which is what the *_options() helpers key
-# off). Every family ships more variants and more quantisations than are listed
+# off), and `role` is what the model does: "asr" for transcription, "diarize"
+# for speaker turns (transcribe_diarize()). Every family ships more variants
+# and more quantisations than are listed
 # here -- see transcribe_models(refresh = TRUE) for the full catalogue (which
 # transcribe_download_model() also consults on its own for an unknown name), and
 # note that any .gguf converted for transcribe.cpp can be passed to
@@ -16,7 +18,9 @@ transcribe_registry <- tibble::tibble(
     "whisper-base",
     "whisper-large-v3-turbo",
     "parakeet-tdt-0.6b-v3",
-    "moonshine-streaming-tiny"
+    "moonshine-streaming-tiny",
+    "Nemotron-3-Diarization",
+    "diar_streaming_sortformer_4spk-v2.1"
   ),
   repo = paste0("handy-computer/", name, "-gguf"),
   file = paste0(name, "-Q8_0.gguf"),
@@ -26,24 +30,30 @@ transcribe_registry <- tibble::tibble(
     "whisper",
     "whisper",
     "parakeet",
-    "moonshine_streaming"
+    "moonshine_streaming",
+    "nemotron3_diar",
+    "sortformer"
   ),
-  size_mb = c(44, 44, 81, 845, 740, 48),
-  wer = c(7.53, 5.72, 5.12, 2.01, 1.94, 4.52),
+  role = c(rep("asr", 6), "diarize", "diarize"),
+  size_mb = c(44, 44, 81, 845, 740, 48, 109, 139),
+  # Word error rate; a diarizer has none (its published score is a DER).
+  wer = c(7.53, 5.72, 5.12, 2.01, 1.94, 4.52, NA, NA),
   note = c(
     "Smallest multilingual Whisper. Good for smoke tests.",
     "English-only; more accurate than whisper-tiny at the same size.",
     "Multilingual, still small.",
     "Best general-purpose multilingual accuracy per unit time.",
     "Fast transducer, 25 European languages, word timestamps.",
-    "Small streaming model, for transcribe_stream_begin()."
+    "Small streaming model, for transcribe_stream_begin().",
+    "Who spoke when, up to 8 speakers, for transcribe_diarize(). OpenMDW-1.1 licence.",
+    "Who spoke when, up to 4 speakers, for transcribe_diarize(). NVIDIA Open Model Licence."
   )
 )
 
 #' Query Hugging Face for every GGUF model published by an author
 #'
-#' Returns the same columns as `transcribe_registry`, with `family`, `size_mb`,
-#' `wer` and `note` left as `NA`: the listing API does not report them, and the
+#' Returns the same columns as `transcribe_registry`, with `family`, `role`,
+#' `size_mb`, `wer` and `note` left as `NA`: the listing API does not report them, and the
 #' repository tags are not a safe substitute (`moonshine-streaming-*` is tagged
 #' `moonshine`, but its transcribe.cpp family is `moonshine_streaming`). The
 #' authoritative family is readable with [transcribe_model_info()] once a model
@@ -108,6 +118,7 @@ hf_gguf_models <- function(user = "handy-computer", quant = "Q8_0") {
     repo = vapply(rows, function(r) r$repo, character(1)),
     file = vapply(rows, function(r) r$file, character(1)),
     family = NA_character_,
+    role = NA_character_,
     size_mb = NA_real_,
     wer = NA_real_,
     note = NA_character_
@@ -148,16 +159,20 @@ registry_cache_file <- function() {
 #' Append extra rows below the curated ones, dropping duplicates
 #'
 #' The curated annotations always win, so a stale cached catalogue can never
-#' mask an updated built-in entry.
+#' mask an updated built-in entry. A catalogue cached before a column existed
+#' (`role`, for one) gets that column as `NA` rather than being dropped.
 #' @noRd
 registry_merge <- function(extra) {
   reg <- transcribe_registry
   if (
     !is.data.frame(extra) ||
       nrow(extra) == 0 ||
-      !all(names(reg) %in% names(extra))
+      !all(c("name", "repo", "file") %in% names(extra))
   ) {
     return(reg)
+  }
+  for (col in setdiff(names(reg), names(extra))) {
+    extra[[col]] <- reg[[col]][NA_integer_]
   }
   extra <- extra[!extra$name %in% reg$name, names(reg), drop = FALSE]
   rbind(reg, extra)
@@ -234,8 +249,8 @@ registry_refresh <- function(warn = TRUE) {
 #' With `refresh = TRUE` the full catalogue published under
 #' [handy-computer](https://huggingface.co/handy-computer) is fetched from the
 #' Hugging Face API and any models not already in the curated set are appended
-#' at the bottom. Those extra rows carry only a name -- `family`, `size_mb`,
-#' `wer` and `note` are `NA`, because the listing API does not report them and
+#' at the bottom. Those extra rows carry only a name -- `family`, `role`,
+#' `size_mb`, `wer` and `note` are `NA`, because the listing API does not report them and
 #' the repository tags are not a safe substitute. Read the authoritative
 #' architecture with [transcribe_model_info()] after downloading.
 #'
@@ -250,8 +265,10 @@ registry_refresh <- function(warn = TRUE) {
 #'   Requires the `httr2` package and a network connection. On failure the
 #'   locally known models are returned with a warning.
 #'
-#' @return A tibble with one row per known model: its name, family, download
-#'   size, published word error rate, whether it is already cached, and a note.
+#' @return A tibble with one row per known model: its name, family, role
+#'   (`"asr"` for transcription, `"diarize"` for [transcribe_diarize()]),
+#'   download size, published word error rate, whether it is already cached,
+#'   and a note.
 #'
 #' @examples
 #' transcribe_models()
@@ -265,7 +282,7 @@ transcribe_models <- function(refresh = FALSE) {
 
   cache <- transcribe_cache_dir()
   reg$downloaded <- file.exists(file.path(cache, reg$file))
-  reg[c("name", "family", "size_mb", "wer", "downloaded", "note")]
+  reg[c("name", "family", "role", "size_mb", "wer", "downloaded", "note")]
 }
 
 #' Look up one registry entry by name, across curated and refreshed models

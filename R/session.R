@@ -34,6 +34,7 @@ transcribe_session <- function(
   n_ctx = NULL
 ) {
   ptr <- model_ptr(model)
+  check_asr_model(model)
   n_threads <- check_scalar_int(n_threads) %||% 0L
   n_ctx <- check_scalar_int(n_ctx) %||% 0L
   kv_type <- match_opt(kv_type, c("auto", "f32", "f16"))

@@ -192,6 +192,11 @@ static SEXP session_tag() {
     return tag;
 }
 
+static SEXP diarize_session_tag() {
+    static SEXP tag = Rf_install("rtranscribe_diarize_session");
+    return tag;
+}
+
 static void model_xptr_finalizer(SEXP ext) {
     if (TYPEOF(ext) != EXTPTRSXP) return;
     transcribe_model * p = (transcribe_model *) R_ExternalPtrAddr(ext);
@@ -206,6 +211,15 @@ static void session_xptr_finalizer(SEXP ext) {
     transcribe_session * p = (transcribe_session *) R_ExternalPtrAddr(ext);
     if (p != NULL) {
         transcribe_session_free(p);
+        R_ClearExternalPtr(ext);
+    }
+}
+
+static void diarize_session_xptr_finalizer(SEXP ext) {
+    if (TYPEOF(ext) != EXTPTRSXP) return;
+    transcribe_diarize_session * p = (transcribe_diarize_session *) R_ExternalPtrAddr(ext);
+    if (p != NULL) {
+        transcribe_diarize_session_free(p);
         R_ClearExternalPtr(ext);
     }
 }
@@ -229,6 +243,16 @@ static SEXP make_session_xptr(transcribe_session * s) {
     return ext;
 }
 
+// A diarize session borrows its model ("the model outlives its sessions",
+// docs/roles.md), so the model handle rides in `prot` and stays reachable for
+// as long as the session is.
+static SEXP make_diarize_session_xptr(transcribe_diarize_session * s, SEXP model) {
+    SEXP ext = PROTECT(R_MakeExternalPtr((void *) s, diarize_session_tag(), model));
+    R_RegisterCFinalizerEx(ext, diarize_session_xptr_finalizer, TRUE);
+    UNPROTECT(1);
+    return ext;
+}
+
 // Dereference with a clear error rather than a segfault when a handle is the
 // wrong kind, or was carried across a save/restore of the R session (where the
 // address comes back NULL).
@@ -242,6 +266,18 @@ static transcribe_model * get_model(SEXP x) {
                    "load the model again in this session.");
     }
     return m;
+}
+
+static transcribe_diarize_session * get_diarize_session(SEXP x) {
+    if (TYPEOF(x) != EXTPTRSXP || R_ExternalPtrTag(x) != diarize_session_tag()) {
+        Rcpp::stop("expected a transcribe diarize session handle");
+    }
+    transcribe_diarize_session * s = (transcribe_diarize_session *) R_ExternalPtrAddr(x);
+    if (s == NULL) {
+        Rcpp::stop("invalid diarize session handle (NULL). Session objects cannot be saved and "
+                   "reloaded; create the session again in this session.");
+    }
+    return s;
 }
 
 static transcribe_session * get_session(SEXP x) {
@@ -418,14 +454,33 @@ static bool abort_callback(void * /*user_data*/) {
 // Install the abort hook for the duration of one native call, and make sure it
 // is removed again even if marshalling below throws. The hook is needed when
 // either half wants it: Ctrl-C handling, a progress tick, or both.
+// The ASR and DIARIZE roles each have their own session type and their own
+// setter, with the same callback signature.
+static void set_abort_asr(void * s, transcribe_abort_callback cb) {
+    transcribe_set_abort_callback((transcribe_session *) s, cb, NULL);
+}
+
+static void set_abort_diarize(void * s, transcribe_abort_callback cb) {
+    transcribe_diarize_set_abort_callback((transcribe_diarize_session *) s, cb, NULL);
+}
+
 namespace {
 struct RunHooks {
-    transcribe_session * s;
-    bool                 active;
+    void * s;
+    void (*set)(void *, transcribe_abort_callback);
+    bool active;
 
     RunHooks(transcribe_session * session, bool interruptible, SEXP tick = R_NilValue,
              double interval = 0.1)
-        : s(session), active(false) {
+        : s(session), set(set_abort_asr), active(false) {
+        install(interruptible, tick, interval);
+    }
+    RunHooks(transcribe_diarize_session * session, bool interruptible, SEXP tick = R_NilValue,
+             double interval = 0.1)
+        : s(session), set(set_abort_diarize), active(false) {
+        install(interruptible, tick, interval);
+    }
+    void install(bool interruptible, SEXP tick, double interval) {
         const bool want_tick = (tick != R_NilValue && TYPEOF(tick) == CLOSXP);
         active               = interruptible || want_tick;
 
@@ -437,10 +492,10 @@ struct RunHooks {
         // inside one interval never ticks at all.
         g_tick_last = std::chrono::steady_clock::now();
 
-        if (active) transcribe_set_abort_callback(s, abort_callback, NULL);
+        if (active) set(s, abort_callback);
     }
     ~RunHooks() {
-        if (active) transcribe_set_abort_callback(s, NULL, NULL);
+        if (active) set(s, NULL);
         g_tick_fn         = NULL;
         g_check_interrupt = false;
     }
@@ -751,6 +806,19 @@ List cpp_model_info(SEXP model) {
     return List::create(_["arch"]    = mk_utf8_str(transcribe_model_arch_string(m)),
                         _["variant"] = mk_utf8_str(transcribe_model_variant_string(m)),
                         _["backend"] = mk_utf8_str(transcribe_model_backend(m)));
+}
+
+// The roles a model serves, as names. A model may serve more than one.
+// [[Rcpp::export]]
+CharacterVector cpp_model_roles(SEXP model) {
+    const uint32_t r = transcribe_model_roles(get_model(model));
+    std::vector<std::string> out;
+    if (r & TRANSCRIBE_ROLE_ASR) out.push_back("asr");
+    if (r & TRANSCRIBE_ROLE_DIARIZE) out.push_back("diarize");
+    if (r & TRANSCRIBE_ROLE_LANGID) out.push_back("langid");
+    if (r & TRANSCRIBE_ROLE_VAD) out.push_back("vad");
+    if (r & TRANSCRIBE_ROLE_TURN) out.push_back("turn");
+    return wrap(out);
 }
 
 // [[Rcpp::export]]
@@ -1226,6 +1294,80 @@ List cpp_stream_snapshot(SEXP session) {
     transcribe_session * s = get_session(session);
     ResultReader         r{s, -1, false};
     return marshal_result(r, transcribe_stream_last_status(s));
+}
+
+// ---------------------------------------------------------------------------
+// Diarization (the DIARIZE role: who spoke when, no text)
+// ---------------------------------------------------------------------------
+
+// [[Rcpp::export]]
+List cpp_diarize_info(SEXP model) {
+    transcribe_diarize_info info;
+    transcribe_diarize_info_init(&info);
+    stop_if_error(transcribe_diarize_get_info(get_model(model), &info), "reading diarization info");
+    return List::create(_["sample_rate"]        = (int) info.sample_rate,
+                        _["max_speakers"]       = (int) info.max_speakers,
+                        _["supports_streaming"] = (bool) info.supports_streaming);
+}
+
+// [[Rcpp::export]]
+SEXP cpp_diarize_session_init(SEXP model, int n_threads) {
+    transcribe_model * m = get_model(model);
+
+    transcribe_diarize_session_params sp;
+    transcribe_diarize_session_params_init(&sp);
+    sp.n_threads = n_threads;
+
+    transcribe_diarize_session * s = NULL;
+    stop_if_error(transcribe_diarize_session_init(m, &sp, &s), "creating diarization session");
+    if (s == NULL) Rcpp::stop("diarization session init returned OK but produced no session");
+
+    return make_diarize_session_xptr(s, model);
+}
+
+// Offline diarization of one recording with the family's default (offline)
+// operating point. Segments come back grouped by speaker, as the library
+// orders them; the R side sorts them by time.
+// [[Rcpp::export]]
+List cpp_diarize_run(SEXP session, NumericVector pcm, bool interruptible, SEXP tick, double tick_interval) {
+    transcribe_diarize_session * s = get_diarize_session(session);
+
+    std::vector<float> buf(pcm.size());
+    for (R_xlen_t i = 0; i < pcm.size(); ++i) buf[i] = (float) pcm[i];
+
+    transcribe_status st;
+    {
+        RunHooks guard(s, interruptible, tick, tick_interval);
+        st = transcribe_diarize_run(s, buf.data(), (int) buf.size(), NULL);
+    }
+    rethrow_if_interrupted(st);
+    stop_if_error(st, "diarization");
+
+    int           n = transcribe_diarize_n_segments(s);
+    NumericVector start(n), end(n), p(n);
+    IntegerVector speaker(n);
+    for (int i = 0; i < n; ++i) {
+        transcribe_speaker_segment sp;
+        transcribe_speaker_segment_init(&sp);
+        stop_if_error(transcribe_diarize_get_segment(s, i, &sp), "reading speaker segment");
+        start[i]   = ms_to_s(sp.t0_ms);
+        end[i]     = ms_to_s(sp.t1_ms);
+        speaker[i] = sp.speaker_id == 0 ? NA_INTEGER : (int) sp.speaker_id;
+        p[i]       = std::isnan(sp.p) ? NA_REAL : (double) sp.p;
+    }
+
+    transcribe_timings t;
+    transcribe_timings_init(&t);
+    List timings = transcribe_diarize_get_timings(s, &t) == TRANSCRIBE_OK
+                       ? List::create(_["load"] = (double) t.load_ms / 1000.0, _["mel"] = (double) t.mel_ms / 1000.0,
+                                      _["encode"] = (double) t.encode_ms / 1000.0,
+                                      _["decode"] = (double) t.decode_ms / 1000.0)
+                       : List::create(_["load"] = NA_REAL, _["mel"] = NA_REAL, _["encode"] = NA_REAL,
+                                      _["decode"] = NA_REAL);
+
+    return List::create(
+        _["segments"] = List::create(_["start"] = start, _["end"] = end, _["speaker_id"] = speaker, _["p"] = p),
+        _["timings"]  = timings);
 }
 
 // ---------------------------------------------------------------------------

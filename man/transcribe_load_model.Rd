@@ -26,7 +26,11 @@ positive value selects that row of \code{\link[=transcribe_devices]{transcribe_d
 must match \code{backend} unless \code{backend = "auto"}.}
 }
 \value{
-A \code{transcribe_model} object.
+A \code{transcribe_model} object. Its \code{roles} element lists the kinds of
+work the model does: \code{"asr"} for transcription (\code{\link[=transcribe_session]{transcribe_session()}},
+\code{\link[=transcribe_run]{transcribe_run()}}), \code{"diarize"} for speaker turns
+(\code{\link[=transcribe_diarize]{transcribe_diarize()}}). Others (\code{"langid"}, \code{"vad"}, \code{"turn"}) have no
+R interface yet.
 }
 \description{
 Loads a GGUF speech-recognition model from disk. The returned object holds an

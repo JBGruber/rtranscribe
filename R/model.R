@@ -22,7 +22,11 @@
 #'   positive value selects that row of [transcribe_devices()] exactly, and it
 #'   must match `backend` unless `backend = "auto"`.
 #'
-#' @return A `transcribe_model` object.
+#' @return A `transcribe_model` object. Its `roles` element lists the kinds of
+#'   work the model does: `"asr"` for transcription ([transcribe_session()],
+#'   [transcribe_run()]), `"diarize"` for speaker turns
+#'   ([transcribe_diarize()]). Others (`"langid"`, `"vad"`, `"turn"`) have no
+#'   R interface yet.
 #'
 #' @examplesIf FALSE
 #' m <- transcribe_load_model("~/models/whisper-tiny-Q8_0.gguf")
@@ -71,9 +75,31 @@ new_transcribe_model <- function(ptr, path) {
       path = path,
       arch = info$arch,
       variant = info$variant,
-      backend = info$backend
+      backend = info$backend,
+      roles = cpp_model_roles(ptr)
     ),
     class = "transcribe_model"
+  )
+}
+
+#' Refuse an ASR call on a model that does not transcribe
+#'
+#' The library answers UNSUPPORTED_ROLE, which is accurate but names no way
+#' out; a diarization model handed to transcribe() is the likely mistake.
+#' @noRd
+check_asr_model <- function(model, call = rlang::caller_env()) {
+  roles <- model$roles
+  if (is.null(roles) || "asr" %in% roles) {
+    return(invisible(model))
+  }
+  cli::cli_abort(
+    c(
+      "{.file {basename(model$path)}} does not transcribe; it serves the {.val {roles}} role{?s}.",
+      if ("diarize" %in% roles) {
+        c("i" = "Use it with {.fn transcribe_diarize}.")
+      }
+    ),
+    call = call
   )
 }
 
@@ -111,7 +137,9 @@ model_ptr <- function(x, arg = "model") {
 #'
 #' @export
 transcribe_capabilities <- function(model) {
-  caps <- cpp_model_capabilities(model_ptr(model))
+  ptr <- model_ptr(model)
+  check_asr_model(model)
+  caps <- cpp_model_capabilities(ptr)
   caps$max_audio <- if (caps$max_audio_ms > 0) caps$max_audio_ms / 1000 else Inf
   caps$max_audio_ms <- NULL
   caps
@@ -183,7 +211,20 @@ print.transcribe_model <- function(x, ...) {
   )
   cli::cli_bullets(c("*" = "file:    {.path {basename(x$path)}}"))
   cli::cli_bullets(c("*" = "backend: {.val {x$backend}}"))
-  caps <- tryCatch(transcribe_capabilities(x), error = function(e) NULL)
+  if (!is.null(x$roles) && !identical(x$roles, "asr")) {
+    cli::cli_bullets(c("*" = "roles: {.val {x$roles}}"))
+  }
+  if ("diarize" %in% x$roles) {
+    info <- tryCatch(cpp_diarize_info(x$ptr), error = function(e) NULL)
+    if (!is.null(info)) {
+      cli::cli_bullets(c(
+        "*" = "diarization: up to {info$max_speakers} speakers, see {.fn transcribe_diarize}"
+      ))
+    }
+  }
+  caps <- if ("asr" %in% x$roles) {
+    tryCatch(transcribe_capabilities(x), error = function(e) NULL)
+  }
   if (!is.null(caps)) {
     nl <- length(caps$languages)
     cli::cli_bullets(c(

@@ -218,3 +218,35 @@ fake_catalogue <- function() {
     note = NA_character_
   )
 }
+
+# A diarization model (the DIARIZE role), e.g. Nemotron-3-Diarization-Q8_0.gguf
+# (109 MB). Point RTRANSCRIBE_TEST_DIARIZER at one, or let the suite download
+# it with RTRANSCRIBE_TEST_DOWNLOAD=1.
+diarizer_path <- function() {
+  p <- Sys.getenv("RTRANSCRIBE_TEST_DIARIZER", "")
+  if (nzchar(p) && file.exists(path.expand(p))) {
+    return(path.expand(p))
+  }
+  if (identical(Sys.getenv("RTRANSCRIBE_TEST_DOWNLOAD"), "1")) {
+    return(transcribe_download_model("Nemotron-3-Diarization", quiet = TRUE))
+  }
+  ""
+}
+
+skip_without_diarizer <- function() {
+  p <- diarizer_path()
+  testthat::skip_if(
+    !nzchar(p),
+    "no diarization model; set RTRANSCRIBE_TEST_DIARIZER"
+  )
+  p
+}
+
+# A model object with the given roles and no native handle behind it, for
+# checks that must fire before anything reaches the native layer.
+fake_model <- function(roles, path = "fake.gguf") {
+  structure(
+    list(ptr = NULL, path = path, arch = "fake", variant = "", backend = "cpu", roles = roles),
+    class = "transcribe_model"
+  )
+}

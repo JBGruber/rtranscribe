@@ -437,7 +437,23 @@ as_session <- function(model, n_threads = NULL) {
     # One-shot path: the native session owns the model it loads, so a single
     # finalizer frees both.
     n_threads <- check_scalar_int(n_threads) %||% 0L
-    sptr <- with_native_log(cpp_open(path, "auto", 0L, n_threads, "auto", 0L))
+    sptr <- tryCatch(
+      with_native_log(cpp_open(path, "auto", 0L, n_threads, "auto", 0L)),
+      error = function(e) {
+        # 20 is TRANSCRIBE_ERR_UNSUPPORTED_ROLE: not a transcription model.
+        if (grepl("(status 20)", conditionMessage(e), fixed = TRUE)) {
+          cli::cli_abort(
+            c(
+              "{.file {basename(path)}} is not a transcription model.",
+              "i" = "A diarization model goes to {.fn transcribe_diarize}."
+            ),
+            parent = e,
+            call = NULL
+          )
+        }
+        stop(e)
+      }
+    )
     mptr <- cpp_session_model(sptr)
     mdl <- if (is.null(mptr)) NULL else new_transcribe_model(mptr, path)
     return(new_transcribe_session(sptr, mdl))

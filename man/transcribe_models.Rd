@@ -12,8 +12,10 @@ Requires the \code{httr2} package and a network connection. On failure the
 locally known models are returned with a warning.}
 }
 \value{
-A tibble with one row per known model: its name, family, download
-size, published word error rate, whether it is already cached, and a note.
+A tibble with one row per known model: its name, family, role
+(\code{"asr"} for transcription, \code{"diarize"} for \code{\link[=transcribe_diarize]{transcribe_diarize()}}),
+download size, published word error rate, whether it is already cached,
+and a note.
 }
 \description{
 By default this is a small curated set of GGUF models to get started with,
@@ -25,8 +27,8 @@ is cached in \code{\link[=transcribe_cache_dir]{transcribe_cache_dir()}} and re-
 With \code{refresh = TRUE} the full catalogue published under
 \href{https://huggingface.co/handy-computer}{handy-computer} is fetched from the
 Hugging Face API and any models not already in the curated set are appended
-at the bottom. Those extra rows carry only a name -- \code{family}, \code{size_mb},
-\code{wer} and \code{note} are \code{NA}, because the listing API does not report them and
+at the bottom. Those extra rows carry only a name -- \code{family}, \code{role},
+\code{size_mb}, \code{wer} and \code{note} are \code{NA}, because the listing API does not report them and
 the repository tags are not a safe substitute. Read the authoritative
 architecture with \code{\link[=transcribe_model_info]{transcribe_model_info()}} after downloading.
 

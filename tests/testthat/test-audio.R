@@ -74,12 +74,13 @@ test_that("the model registry is a static tibble, not a function", {
   expect_s3_class(rtranscribe:::transcribe_registry, "tbl_df")
   expect_false(is.function(rtranscribe:::transcribe_registry))
   expect_true(all(
-    c("name", "repo", "file", "family", "size_mb", "wer", "note") %in%
+    c("name", "repo", "file", "family", "role", "size_mb", "wer", "note") %in%
       names(rtranscribe:::transcribe_registry)
   ))
   # Every curated entry must be fully annotated; that is the point of curating.
   reg <- rtranscribe:::transcribe_registry
   expect_false(anyNA(reg$family))
+  expect_true(all(reg$role %in% c("asr", "diarize")))
   expect_false(anyNA(reg$note))
   expect_false(anyNA(reg$size_mb))
   expect_false(anyDuplicated(reg$name) > 0)
@@ -93,7 +94,8 @@ test_that("transcribe_models() returns the curated set by default", {
   expect_gt(nrow(m), 0)
   expect_equal(nrow(m), nrow(rtranscribe:::transcribe_registry))
   expect_true(all(
-    c("name", "family", "size_mb", "wer", "downloaded", "note") %in% names(m)
+    c("name", "family", "role", "size_mb", "wer", "downloaded", "note") %in%
+      names(m)
   ))
   expect_type(m$downloaded, "logical")
 })
@@ -131,6 +133,9 @@ test_that("refresh appends unannotated rows below the curated ones", {
   expect_equal(m$name[nrow(m)], "brand-new-model")
   expect_true(is.na(m$note[nrow(m)]))
   expect_true(is.na(m$family[nrow(m)]))
+  # The stand-in listing has no role column, like a catalogue cached before
+  # the column existed; it is filled in rather than the whole cache dropped.
+  expect_true(is.na(m$role[nrow(m)]))
   expect_equal(anyDuplicated(m$name), 0L)
 
   # and the appended model becomes resolvable for download
