@@ -258,6 +258,7 @@ transcribe_long <- function(
     cli::cli_progress_update(id = bar, set = i - 1L, force = TRUE, .envir = environment())
   }
   inner_progress <- isTRUE(progress) && is.null(bar)
+  split_told <- FALSE
 
   while (i <= nrow(state$plan)) {
     row <- state$plan[i, ]
@@ -279,9 +280,8 @@ transcribe_long <- function(
     if (res$status %in% c(18L, 19L) && row$depth < max_split_depth) {
       halves <- split_chunk(pcm, row, overlap_seconds, sample_rate)
       if (!is.null(halves)) {
-        cli::cli_inform(
-          "Chunk {i} ended with {.val {res$status_message}}; running it again as two halves."
-        )
+        inform_split(res$status, row$from, row$to, first = !split_told)
+        split_told <- TRUE
         state$plan <- rbind(
           state$plan[seq_len(i - 1L), ],
           halves,
@@ -464,6 +464,31 @@ check_seconds <- function(x, arg, positive = FALSE, call = rlang::caller_env()) 
 #' How many times a failing chunk is halved: down to an eighth
 #' @noRd
 max_split_depth <- 3L
+
+#' Say that a stretch is being transcribed again in two pieces
+#'
+#' Named by its times: chunk numbers shift when a chunk is split, so a second
+#' split of the same stretch would otherwise carry the same number.
+#' @noRd
+inform_split <- function(status, from, to, first = FALSE) {
+  # 18 is OUTPUT_TRUNCATED, 19 OUTPUT_REPETITION.
+  why <- if (identical(status, 18L)) {
+    "ran out of room for output"
+  } else {
+    "got stuck repeating itself"
+  }
+  msg <- c(
+    "i" = "The model {why} between {format_mmss(from)} and {format_mmss(to)}.",
+    " " = "Transcribing that stretch again as two shorter pieces."
+  )
+  if (first) {
+    msg <- c(
+      msg,
+      "i" = "Nothing to do: this is handled automatically, and the result's {.code chunks} table shows how each piece ended."
+    )
+  }
+  cli::cli_inform(msg)
+}
 
 #' Split a chunk in two at its quietest point, for a retry
 #'

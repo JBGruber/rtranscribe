@@ -318,6 +318,18 @@ test_that("a retry splits a chunk at its quiet middle", {
   expect_null(split_chunk(pcm, tibble::tibble(from = 0, cut = 1, to = 1, depth = 0L), 0))
 })
 
+test_that("a retry names its stretch by time, and says once that nothing is needed", {
+  expect_message(
+    inform_split(19L, 3104.7, 3637.9, first = TRUE),
+    "repeating itself between 51:45 and 60:38"
+  )
+  expect_message(inform_split(19L, 3104.7, 3510.6, first = TRUE), "Nothing to do")
+  second <- tryCatch(inform_split(19L, 3104.7, 3510.6), message = conditionMessage)
+  expect_match(second, "between 51:45 and 58:31")
+  expect_no_match(second, "Nothing to do")
+  expect_message(inform_split(18L, 0, 600), "ran out of room for output between 0:00 and 10:00")
+})
+
 test_that("transcribe_long() checks its arguments before loading anything", {
   gguf <- dummy_gguf()
   pcm <- numeric(16000)
