@@ -133,6 +133,26 @@ noticed during that stretch either. Once the line moves, the elapsed time
 counts from the start of the call, silent stretch included.
 }
 
+\section{Long recordings}{
+One run over a long recording can run out of memory, take hours, or stop
+before the end. \code{\link[=transcribe_long]{transcribe_long()}} transcribes in chunks instead. To point
+at it when it would help:
+\itemize{
+\item Before a run over more than 20 minutes of audio with a model that has a
+hard length limit (a finite \code{effective_max_audio} in
+\code{\link[=transcribe_session_limits]{transcribe_session_limits()}}), a message says so, once per R session.
+\item When a run stops with status \code{OUTPUT_TRUNCATED} or \code{OUTPUT_REPETITION},
+a warning says the transcript is partial.
+\item When a run over more than 20 minutes fails with "out of memory" or
+\code{INPUT_TOO_LONG}, the error says so.
+\item When a run ends with status OK but its last segment ends more than 3
+minutes (and more than 5\%) before the audio does, a warning gives where
+the transcript ends. The library cannot tell a model that stopped early
+from one that reached the end, so this is the only sign of it; trailing
+silence sets it off too.
+}
+}
+
 \examples{
 \dontshow{if (FALSE) withAutoprint(\{ # examplesIf}
 m <- transcribe_load_model("model.gguf")

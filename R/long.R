@@ -242,6 +242,11 @@ transcribe_long <- function(
     save_state()
   }
 
+  # transcribe_run() would otherwise point each chunk at transcribe_long().
+  old_in_long <- the$in_long
+  the$in_long <- TRUE
+  on.exit(the$in_long <- old_in_long, add = TRUE)
+
   i <- length(state$pieces) + 1L
   bar <- NULL
   if (isTRUE(progress) && nrow(state$plan) > 1L) {

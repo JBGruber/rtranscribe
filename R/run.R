@@ -155,6 +155,25 @@ build_run_opts <- function(
 #' noticed during that stretch either. Once the line moves, the elapsed time
 #' counts from the start of the call, silent stretch included.
 #'
+#' # Long recordings
+#'
+#' One run over a long recording can run out of memory, take hours, or stop
+#' before the end. [transcribe_long()] transcribes in chunks instead. To point
+#' at it when it would help:
+#'
+#' * Before a run over more than 20 minutes of audio with a model that has a
+#'   hard length limit (a finite `effective_max_audio` in
+#'   [transcribe_session_limits()]), a message says so, once per R session.
+#' * When a run stops with status `OUTPUT_TRUNCATED` or `OUTPUT_REPETITION`,
+#'   a warning says the transcript is partial.
+#' * When a run over more than 20 minutes fails with "out of memory" or
+#'   `INPUT_TOO_LONG`, the error says so.
+#' * When a run ends with status OK but its last segment ends more than 3
+#'   minutes (and more than 5%) before the audio does, a warning gives where
+#'   the transcript ends. The library cannot tell a model that stopped early
+#'   from one that reached the end, so this is the only sign of it; trailing
+#'   silence sets it off too.
+#'
 #' @return A [transcribe_result] object.
 #'
 #' @examplesIf FALSE
@@ -211,17 +230,143 @@ transcribe_run <- function(
     old_verbosity <- transcribe_set_verbosity("info")
     on.exit(transcribe_set_verbosity(old_verbosity), add = TRUE)
   }
+  secs <- length(pcm) / 16000
+  # transcribe_long() runs chunks through here, and handles all of this itself.
+  hints <- !isTRUE(the$in_long)
+  if (hints && secs > long_audio_seconds) {
+    max_audio <- tryCatch(
+      transcribe_session_limits(session)$effective_max_audio,
+      error = function(e) Inf
+    )
+    inform_long_audio(secs, max_audio)
+  }
+
   tick <- maybe_ticker(
     progress,
     verbose,
-    length(pcm) / 16000,
+    secs,
     envir = environment()
   )
 
-  raw <- with_native_log(
-    cpp_run(ptr, pcm, opts, isTRUE(interruptible), tick, tick_interval())
+  run_env <- environment()
+  raw <- tryCatch(
+    with_native_log(
+      cpp_run(ptr, pcm, opts, isTRUE(interruptible), tick, tick_interval())
+    ),
+    error = function(e) {
+      if (hints) abort_with_long_hint(e, secs, call = run_env)
+      stop(e)
+    }
   )
-  new_transcribe_result(raw, audio_seconds = length(pcm) / 16000)
+  res <- new_transcribe_result(raw, audio_seconds = secs)
+  if (hints) {
+    warn_partial(res)
+    warn_coverage(res)
+  }
+  res
+}
+
+#' Audio longer than this gets pointed at transcribe_long()
+#' @noRd
+long_audio_seconds <- 20 * 60
+
+#' Before a long run on a model with a hard length limit: mention
+#' transcribe_long(), once per R session
+#' @noRd
+inform_long_audio <- function(secs, max_audio) {
+  if (!is.finite(max_audio) || secs <= long_audio_seconds) {
+    return(invisible(FALSE))
+  }
+  cli::cli_inform(
+    c(
+      "i" = "This recording is {format_duration(secs)} long, and this model takes at most {format_duration(max_audio)} per run.",
+      " " = "{.fn transcribe_long} transcribes it in chunks, which needs much less memory and is usually much faster than one pass."
+    ),
+    .frequency = "once",
+    .frequency_id = "rtranscribe_long_audio"
+  )
+  invisible(TRUE)
+}
+
+#' Re-raise a run error on long audio with a pointer to transcribe_long()
+#'
+#' Only for the two errors chunking fixes: running out of memory (status 7,
+#' or a backend that says so in its own words) and INPUT_TOO_LONG (17).
+#' @noRd
+abort_with_long_hint <- function(e, secs, call) {
+  msg <- conditionMessage(e)
+  oom <- grepl("(status 7)", msg, fixed = TRUE) ||
+    grepl("out of memory", msg, ignore.case = TRUE)
+  too_long <- grepl("(status 17)", msg, fixed = TRUE)
+  if (secs <= long_audio_seconds || !(oom || too_long)) {
+    return(invisible(NULL))
+  }
+  cli::cli_abort(
+    c(
+      "{msg}",
+      "i" = if (oom) {
+        "{.fn transcribe_long} transcribes {format_duration(secs)} of audio in chunks, each of which needs far less memory."
+      } else {
+        "{.fn transcribe_long} transcribes it in chunks that each fit the model's limit."
+      }
+    ),
+    call = call
+  )
+}
+
+#' Warn that a run stopped before the end of the audio, as the library says
+#' @noRd
+warn_partial <- function(res) {
+  # 18 is OUTPUT_TRUNCATED, 19 OUTPUT_REPETITION.
+  if (!res$status %in% c(18L, 19L)) {
+    return(invisible(FALSE))
+  }
+  why <- if (identical(res$status, 18L)) {
+    "The model ran out of room for output before the end of the audio."
+  } else {
+    "The model began repeating itself and was stopped."
+  }
+  cli::cli_warn(c(
+    "The transcript is partial.",
+    "x" = why,
+    "i" = "{.fn transcribe_long} transcribes in shorter chunks, and runs a chunk that stops like this again as two halves."
+  ))
+  invisible(TRUE)
+}
+
+#' Warn when a transcript with status OK ends long before the audio does
+#'
+#' The library cannot tell a model that emits end-of-stream early from one
+#' that reached the end, so this is the only place an early stop shows up.
+#' @noRd
+warn_coverage <- function(res) {
+  secs <- res$audio_seconds
+  seg <- res$segments
+  if (
+    !identical(res$status, 0L) ||
+      identical(res$timestamp_kind, "none") ||
+      nrow(seg) == 0L ||
+      is.na(secs)
+  ) {
+    return(invisible(FALSE))
+  }
+  last <- max(seg$end, na.rm = TRUE)
+  if (!is.finite(last) || secs - last <= max(180, 0.05 * secs)) {
+    return(invisible(FALSE))
+  }
+  cli::cli_warn(c(
+    "The transcript ends at {format_mmss(last)} of {format_mmss(secs)}.",
+    "i" = "Unless the rest is silence, the model stopped early without reporting it.",
+    "i" = "{.fn transcribe_long} transcribes long recordings in chunks."
+  ))
+  invisible(TRUE)
+}
+
+#' Seconds as m:ss, minutes unbounded ("60:38")
+#' @noRd
+format_mmss <- function(seconds) {
+  s <- as.integer(round(seconds))
+  sprintf("%d:%02d", s %/% 60L, s %% 60L)
 }
 
 #' Transcribe several clips in one call
