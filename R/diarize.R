@@ -10,7 +10,8 @@
 #' a transcription model that can attribute speakers (MOSS-Transcribe-Diarize,
 #' for one) to label its own segments. A diarization model keeps speaker ids
 #' stable across a whole meeting, where a transcription model's ids only hold
-#' within one run.
+#' within one run. [transcribe_long()] uses one that way, to give a chunked
+#' transcript speaker ids that hold from start to end.
 #'
 #' Models that serve this role report `"diarize"` in `model$roles`. Two are in
 #' [transcribe_models()]: `"Nemotron-3-Diarization"` (up to 8 speakers, 109 MB)
@@ -39,6 +40,7 @@
 #' turns
 #' table(turns$speaker_id)
 #'
+#' @seealso [transcribe_long()] to attach these speakers to a transcript.
 #' @export
 transcribe_diarize <- function(
   audio,

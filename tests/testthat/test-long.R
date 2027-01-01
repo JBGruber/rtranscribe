@@ -172,6 +172,32 @@ test_that("without a straddling segment the next chunk starts at the cut", {
   expect_equal(nrow(out$words), 0L)
 })
 
+test_that("a next-chunk segment reaching well past the straddler is kept", {
+  # The first chunk's last segment crosses the cut at 3 s; the second
+  # chunk's first segment starts inside it but is mostly new speech.
+  c1 <- list(segments = seg_tbl(c(0), c(3.8), c("and so my fellow americans ask")))
+  c2 <- list(segments = seg_tbl(c(3, 7.6), c(7.6, 10), c("ask not what your country", "can do")))
+  out <- stitch_chunks(list(c1, c2), cuts = 3)
+  expect_equal(
+    out$segments$text,
+    c("and so my fellow americans ask", "ask not what your country", "can do")
+  )
+})
+
+test_that("a piece that stopped early does not hide the next one", {
+  # The first piece looped: its last segment was closed at the end of its
+  # audio (13 s), past the cut at 10 s, though it says little.
+  c1 <- list(segments = seg_tbl(c(0, 8), c(7, 13), c("a", "b b b")))
+  c2 <- list(segments = seg_tbl(c(10, 11), c(11, 14), c("c", "d")))
+  out <- stitch_chunks(list(c1, c2), cuts = 10, partial = c(TRUE, FALSE))
+  expect_equal(out$segments$text, c("a", "b b b", "c", "d"))
+  expect_equal(out$segments$end, c(7, 10, 11, 14))
+
+  # Without the flag, the long segment hides both.
+  out <- stitch_chunks(list(c1, c2), cuts = 10)
+  expect_equal(out$segments$text, c("a", "b b b"))
+})
+
 test_that("stitching without timestamps concatenates", {
   c1 <- list(segments = seg_tbl(0, 0, "first part"))
   c2 <- list(segments = seg_tbl(0, 0, "second part"))
@@ -278,4 +304,125 @@ test_that("assign_speakers leaves speakers empty without turns", {
   segs <- seg_tbl(0, 1, "a")
   out <- assign_speakers(segs, tibble::tibble(start = numeric(), end = numeric(), speaker_id = integer()))
   expect_true(is.na(out$segments$speaker_id))
+})
+
+test_that("a retry splits a chunk at its quiet middle", {
+  pcm <- noise_with_silence(20, list(c(9, 9.6)))
+  row <- tibble::tibble(from = 0, cut = 20, to = 20, depth = 0L)
+  halves <- split_chunk(pcm, row, overlap_seconds = 2)
+  expect_equal(nrow(halves), 2L)
+  expect_true(halves$cut[[1]] >= 9 && halves$cut[[1]] <= 9.6)
+  expect_equal(halves$from, c(0, halves$cut[[1]]))
+  expect_equal(halves$to, c(halves$cut[[1]] + 2, 20))
+  expect_equal(halves$depth, c(1L, 1L))
+  expect_null(split_chunk(pcm, tibble::tibble(from = 0, cut = 1, to = 1, depth = 0L), 0))
+})
+
+test_that("transcribe_long() checks its arguments before loading anything", {
+  gguf <- dummy_gguf()
+  pcm <- numeric(16000)
+  expect_error(
+    transcribe_long(pcm, gguf, chunk_seconds = 10, overlap_seconds = 6),
+    "at most half"
+  )
+  expect_error(transcribe_long(pcm, gguf, chunk_seconds = -1), "positive")
+  expect_error(transcribe_long(pcm, gguf, langauge = "en"), "not an argument")
+  expect_error(transcribe_long(pcm, gguf, "en"), "must be a single positive")
+  expect_error(
+    transcribe_long(pcm, gguf, task = "instruct", prompt = "Summarise."),
+    "instruct"
+  )
+  expect_error(transcribe_long(pcm, gguf, timestamps = "sometimes"), "timestamps")
+  expect_error(transcribe_long(pcm, gguf, checkpoint = 1), "checkpoint")
+  expect_error(
+    transcribe_long(pcm, gguf, diarizer = fake_model("asr")),
+    "not a diarization model"
+  )
+})
+
+test_that("transcribe_long() chunks a short clip and stitches it back", {
+  path <- skip_without_model()
+  pcm <- sample_audio()
+  res <- transcribe_long(
+    pcm,
+    path,
+    chunk_seconds = 4,
+    overlap_seconds = 1,
+    progress = FALSE
+  )
+
+  expect_s3_class(res, "transcribe_result")
+  expect_equal(res$status, 0L)
+  expect_named(
+    res$chunks,
+    c("from", "cut", "to", "status", "status_message", "truncated", "elapsed")
+  )
+  expect_equal(nrow(res$chunks), 3L)
+  expect_equal(res$chunks$from[-1], res$chunks$cut[-3])
+  expect_equal(res$chunks$cut[[3]], length(pcm) / 16000)
+  expect_true(all(res$chunks$elapsed > 0))
+  expect_length(res$raw_text, 3L)
+
+  expect_true(all(c("chunk", "chunk_speaker") %in% names(res$segments)))
+  expect_true(all(res$segments$chunk %in% 1:3))
+  expect_false(is.unsorted(res$segments$start))
+  expect_true(all(res$segments$end <= length(pcm) / 16000 + 0.5))
+  expect_gt(max(res$segments$end), 8)
+  expect_true(all(is.na(res$segments$speaker_id)))
+  # The middle chunk's words survive the stitch at both cuts.
+  expect_match(tolower(res$text), "not what your country", fixed = TRUE)
+  expect_output(suppressMessages(print(res)), "country")
+})
+
+test_that("an unbounded model runs in one piece unless chunk_seconds is set", {
+  path <- skip_without_model()
+  pcm <- sample_audio()
+  s <- transcribe_session(transcribe_load_model(path))
+  skip_if(
+    is.finite(transcribe_session_limits(s)$effective_max_audio),
+    "model has a length limit"
+  )
+  res <- transcribe_long(pcm, s, progress = FALSE)
+  expect_equal(nrow(res$chunks), 1L)
+  expect_equal(res$text, transcribe_run(s, pcm, progress = FALSE)$text)
+})
+
+test_that("a checkpoint resumes a run and refuses other settings", {
+  path <- skip_without_model()
+  pcm <- sample_audio()
+  ck <- withr::local_tempfile(fileext = ".rds")
+  run <- function(...) {
+    transcribe_long(pcm, path, overlap_seconds = 1, progress = FALSE, checkpoint = ck, ...)
+  }
+
+  a <- run(chunk_seconds = 4)
+  expect_true(file.exists(ck))
+
+  # Pretend the run stopped after the first chunk.
+  st <- readRDS(ck)
+  st$pieces <- st$pieces[1]
+  st$elapsed <- st$elapsed[1]
+  saveRDS(st, ck)
+  expect_message(b <- run(chunk_seconds = 4), "1 of 3 chunks done")
+  expect_equal(b$text, a$text)
+  expect_equal(nrow(b$chunks), 3L)
+
+  expect_error(run(chunk_seconds = 5), "different")
+})
+
+test_that("a diarizer gives every segment a speaker", {
+  path <- skip_without_model()
+  diar <- skip_without_diarizer()
+  pcm <- sample_audio()
+  res <- transcribe_long(
+    pcm,
+    path,
+    chunk_seconds = 4,
+    overlap_seconds = 1,
+    diarizer = diar,
+    progress = FALSE
+  )
+  expect_false(anyNA(res$segments$speaker_id))
+  expect_named(res$speakers, c("start", "end", "speaker_id", "p"))
+  expect_gt(res$timings$diarize, 0)
 })

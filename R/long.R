@@ -3,6 +3,488 @@
 # The helpers here take plain vectors and tibbles, so every step of
 # transcribe_long() can be tested without a model.
 
+#' Transcribe a long recording in chunks
+#'
+#' Cuts a recording into chunks at quiet points, transcribes them one after
+#' the other with one session, and stitches the pieces back into a single
+#' result. Use it for recordings of more than about 20 minutes with models
+#' that have a hard cap on input length, such as MOSS-Transcribe-Diarize:
+#' there one pass over an hour runs out of GPU memory, or takes hours on the
+#' CPU, while ten-minute chunks take minutes. With `diarizer`, speaker ids
+#' come from one diarization of the whole recording, so they hold from start
+#' to end.
+#'
+#' @section Chunks:
+#' The recording is split into `ceiling(duration / chunk_seconds)` chunks of
+#' equal target length. Each cut is moved to the quietest half second in the
+#' 30 seconds before its target. Each chunk is transcribed together with the
+#' first `overlap_seconds` of the next one, and the overlap is removed again
+#' when stitching: a chunk keeps the segments that start before its cut, a
+#' segment that straddles the cut is kept whole, and the next chunk drops its
+#' segments that lie mostly (by their midpoint) before that segment ends. A
+#' segment of the next chunk that reaches well past it is kept, so a word or
+#' two at a cut can appear twice rather than a sentence going missing.
+#'
+#' A chunk that ends with status `OUTPUT_REPETITION` or `OUTPUT_TRUNCATED` is
+#' run again as two halves, split at its quietest point; the model may not
+#' loop on different audio. A half that stops the same way is split again, down
+#' to an eighth of a chunk. If that still fails, its partial transcript is kept
+#' and the status says so.
+#'
+#' Models without a hard length limit (`effective_max_audio` is `Inf` in
+#' [transcribe_session_limits()]), such as Whisper and Parakeet, window long
+#' audio internally. For them the recording is transcribed in one run unless
+#' `chunk_seconds` is given explicitly, and `diarizer` still applies. If
+#' `chunk_seconds` is more than a third of a session's limit, it is lowered to
+#' that, with a message.
+#'
+#' With `timestamps = "none"` there are no times to deduplicate by, so the
+#' overlap is set to 0 and the chunks are joined end to end.
+#'
+#' @section Speakers:
+#' * With `diarizer`, the whole recording is diarized once with
+#'   [transcribe_diarize()], before transcription starts. Each segment goes to
+#'   the speaker with the largest total overlap, summed over all of that
+#'   speaker's turns; a segment that overlaps no turn goes to the nearest one.
+#'   When the model returns word timestamps, words are attributed one by one
+#'   and a segment is split where the speaker changes. This works with models
+#'   that cannot diarize themselves, such as Parakeet.
+#' * Without `diarizer`, a model that labels speakers (MOSS with
+#'   `diarize = TRUE`, say) does so per chunk, and its labels mean nothing
+#'   across chunks. They are linked through the overlaps instead: labels that
+#'   speak at the same time in an overlap are matched, and a label that
+#'   cannot be matched, such as someone who is silent during an overlap, gets
+#'   a new id. This can split one person into several ids (on a meeting with
+#'   8 people, 24 ids), so a warning says so. The model's own labels are kept
+#'   in `segments$chunk_speaker`.
+#' * With neither, speaker columns stay `NA`.
+#'
+#' A diarizer is never downloaded unless you name one.
+#'
+#' @section Checkpoints:
+#' With `checkpoint`, the state is saved to that `.rds` file after the
+#' diarization and after every chunk. Calling `transcribe_long()` again with
+#' the same recording, settings and `checkpoint` skips what is done, so an
+#' interrupted run (<kbd>Ctrl</kbd>+<kbd>C</kbd>, a crash) picks up where it
+#' stopped. The file is kept afterwards: delete it yourself. A checkpoint
+#' written for a different recording or different settings is an error
+#' rather than being overwritten.
+#'
+#' @inheritParams transcribe
+#' @param model A transcription model: a path to a `.gguf` file, a name from
+#'   [transcribe_models()], a `transcribe_model`, or a `transcribe_session`.
+#' @param chunk_seconds Target length of a chunk in seconds. The default, 10
+#'   minutes, was verified on hour-long meetings with MOSS. Shorter chunks run
+#'   faster but give the model less context.
+#' @param overlap_seconds Seconds of the next chunk each chunk also
+#'   transcribes, at most half of `chunk_seconds`. The overlap is what lets
+#'   the pieces be joined without cutting a sentence in half.
+#' @param diarizer A diarization model for speaker ids: a path, a name such
+#'   as `"Nemotron-3-Diarization"` (downloaded on demand, after asking), or a
+#'   `transcribe_model`. `NULL` (default) uses none.
+#' @param diarize Passed to [transcribe_run()]: whether the transcription
+#'   model labels speakers itself.
+#' @param ... Further arguments to [transcribe_run()], such as `language`,
+#'   `timestamps`, `vocabulary` or `family`.
+#' @param n_threads Number of CPU threads, for the transcription model (unless
+#'   `model` is already a session) and the diarizer. `NULL` lets the library
+#'   decide.
+#' @param progress Whether to show a progress bar over the chunks, with an
+#'   estimate of the time left. `NULL` (default) enables it in interactive
+#'   sessions outside knitr. A recording that runs in one piece shows the
+#'   status line of [transcribe_run()] instead.
+#' @param checkpoint Path to an `.rds` file to keep finished chunks in, or
+#'   `NULL` (default). See the Checkpoints section.
+#'
+#' @return A [transcribe_result], with these differences:
+#'   * `segments` has two more columns: `chunk`, the chunk a segment comes
+#'     from, and `chunk_speaker`, the transcription model's own speaker label
+#'     within that chunk.
+#'   * `speakers` holds the diarizer's turns when there is a diarizer.
+#'   * `raw_text` has one element per chunk, overlap included.
+#'   * `timings` are summed over chunks, plus `diarize`, the seconds the
+#'     diarizer took.
+#'   * `status` is the first chunk status that is not OK, and `truncated` is
+#'     `TRUE` if any chunk was truncated.
+#'   * `chunks` is a tibble with one row per chunk: `from` and `cut` delimit
+#'     the stretch it is kept for, `to` is where its audio ended, and
+#'     `status`, `status_message`, `truncated` and `elapsed` (seconds) describe
+#'     its run.
+#'
+#' @examplesIf FALSE
+#' res <- transcribe_long(
+#'   "meeting.mp4",
+#'   "MOSS-Transcribe-Diarize",
+#'   diarizer = "Nemotron-3-Diarization",
+#'   checkpoint = "meeting-progress.rds"
+#' )
+#' res$chunks
+#' as.data.frame(res)
+#'
+#' # Word times and speaker ids from a model that cannot diarize itself.
+#' transcribe_long("meeting.mp4", "parakeet-tdt-0.6b-v3",
+#'                 diarizer = "Nemotron-3-Diarization", timestamps = "word")
+#'
+#' @seealso [transcribe()] for recordings that fit one run,
+#'   [transcribe_diarize()] for speaker turns alone.
+#' @export
+transcribe_long <- function(
+  audio,
+  model,
+  chunk_seconds = 600,
+  overlap_seconds = 30,
+  diarizer = NULL,
+  diarize = NULL,
+  ...,
+  n_threads = NULL,
+  progress = NULL,
+  checkpoint = NULL
+) {
+  sample_rate <- 16000
+  chunk_set <- !missing(chunk_seconds)
+  check_seconds(chunk_seconds, "chunk_seconds", positive = TRUE)
+  check_seconds(overlap_seconds, "overlap_seconds")
+  if (overlap_seconds > chunk_seconds / 2) {
+    cli::cli_abort(c(
+      "{.arg overlap_seconds} must be at most half of {.arg chunk_seconds}.",
+      "x" = "You gave {overlap_seconds} and {chunk_seconds}."
+    ))
+  }
+  if (
+    !is.null(checkpoint) &&
+      (!is.character(checkpoint) || length(checkpoint) != 1L || is.na(checkpoint))
+  ) {
+    cli::cli_abort("{.arg checkpoint} must be a single file path or {.code NULL}.")
+  }
+  dots <- check_long_dots(list(...), diarize)
+  progress <- progress %||%
+    (interactive() && !isTRUE(getOption("knitr.in.progress")))
+  interruptible <- dots$interruptible %||% TRUE
+
+  if (!is.null(diarizer)) {
+    diarizer <- as_diarize_model(diarizer, arg = "diarizer")
+  }
+  session <- as_session(model, n_threads = n_threads)
+  pcm <- as_pcm(audio)
+  duration <- length(pcm) / sample_rate
+
+  caps <- if (!is.null(session$model)) transcribe_capabilities(session$model)
+  by_time <- !identical(dots$timestamps, "none") &&
+    !identical(caps$max_timestamp_kind, "none")
+  if (!by_time) {
+    overlap_seconds <- 0
+  }
+
+  max_audio <- transcribe_session_limits(session)$effective_max_audio
+  if (is.finite(max_audio) || chunk_set) {
+    if (is.finite(max_audio) && chunk_seconds > max_audio / 3) {
+      chunk_seconds <- floor(max_audio / 3)
+      overlap_seconds <- min(overlap_seconds, chunk_seconds / 2)
+      cli::cli_inform(
+        "Lowering {.arg chunk_seconds} to {chunk_seconds}: this session takes at most {round(max_audio)} seconds of audio per run."
+      )
+    }
+    plan <- plan_cuts(pcm, chunk_seconds, overlap_seconds, sample_rate)
+  } else {
+    plan <- chunk_table(0, duration, 0, duration)
+  }
+  plan$depth <- rep(0L, nrow(plan))
+
+  key <- list(
+    samples = length(pcm),
+    probe = sum(pcm[seq.int(1L, length(pcm), by = 7919L)]),
+    model = basename(session$model$path %||% ""),
+    chunk_seconds = chunk_seconds,
+    overlap_seconds = overlap_seconds,
+    diarize = diarize,
+    diarizer = if (!is.null(diarizer)) basename(diarizer$path),
+    options = dots[setdiff(names(dots), c("interruptible", "verbose"))]
+  )
+  state <- list(
+    key = key,
+    plan = plan,
+    pieces = list(),
+    elapsed = numeric(0),
+    turns = NULL,
+    diarize_seconds = NA_real_
+  )
+  if (!is.null(checkpoint) && file.exists(checkpoint)) {
+    old <- readRDS(checkpoint)
+    if (!identical(old$key, key)) {
+      cli::cli_abort(c(
+        "{.file {checkpoint}} is a checkpoint for a different recording or different settings.",
+        "i" = "Delete it, or pass another {.arg checkpoint} path."
+      ))
+    }
+    state <- old
+    cli::cli_inform(
+      "Resuming from {.file {checkpoint}}: {length(state$pieces)} of {nrow(state$plan)} chunk{?s} done."
+    )
+  }
+  save_state <- function() {
+    if (!is.null(checkpoint)) {
+      tmp <- paste0(checkpoint, ".tmp")
+      saveRDS(state, tmp)
+      file.rename(tmp, checkpoint)
+    }
+  }
+
+  if (!is.null(diarizer) && is.null(state$turns)) {
+    t0 <- Sys.time()
+    state$turns <- transcribe_diarize(
+      pcm,
+      diarizer,
+      n_threads = n_threads,
+      interruptible = interruptible,
+      progress = progress
+    )
+    state$diarize_seconds <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    save_state()
+  }
+
+  i <- length(state$pieces) + 1L
+  bar <- NULL
+  if (isTRUE(progress) && nrow(state$plan) > 1L) {
+    bar <- cli::cli_progress_bar(
+      format = "Transcribing {cli::pb_bar} {cli::pb_current}/{cli::pb_total} chunks | ETA {cli::pb_eta}",
+      total = nrow(state$plan),
+      .envir = environment()
+    )
+    cli::cli_progress_update(id = bar, set = i - 1L, force = TRUE, .envir = environment())
+  }
+  inner_progress <- isTRUE(progress) && is.null(bar)
+
+  while (i <= nrow(state$plan)) {
+    row <- state$plan[i, ]
+    slice <- pcm[(round(row$from * sample_rate) + 1L):round(row$to * sample_rate)]
+    t0 <- Sys.time()
+    res <- transcribe_run(
+      session,
+      slice,
+      diarize = diarize,
+      progress = inner_progress,
+      ...
+    )
+    secs <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    rm(slice)
+
+    # 18 is OUTPUT_TRUNCATED, 19 OUTPUT_REPETITION. Once is not always
+    # enough: on a 60-minute meeting a half looped again where its quarters
+    # did not.
+    if (res$status %in% c(18L, 19L) && row$depth < max_split_depth) {
+      halves <- split_chunk(pcm, row, overlap_seconds, sample_rate)
+      if (!is.null(halves)) {
+        cli::cli_inform(
+          "Chunk {i} ended with {.val {res$status_message}}; running it again as two halves."
+        )
+        state$plan <- rbind(
+          state$plan[seq_len(i - 1L), ],
+          halves,
+          state$plan[-seq_len(i), ]
+        )
+        if (!is.null(bar)) {
+          cli::cli_progress_update(id = bar, total = nrow(state$plan), .envir = environment())
+        }
+        next
+      }
+    }
+
+    state$pieces[[i]] <- shift_times(res, row$from)
+    state$elapsed[[i]] <- secs
+    save_state()
+    if (!is.null(bar)) {
+      cli::cli_progress_update(id = bar, set = i, .envir = environment())
+    }
+    i <- i + 1L
+  }
+  if (!is.null(bar)) {
+    cli::cli_progress_done(id = bar, .envir = environment())
+  }
+
+  long_result(state, by_time, duration)
+}
+
+#' Assemble the stitched result of transcribe_long()
+#' @noRd
+long_result <- function(state, by_time, duration) {
+  pieces <- state$pieces
+  plan <- state$plan
+  n <- nrow(plan)
+  status <- vapply(pieces, function(p) as.integer(p$status), integer(1))
+  out <- stitch_chunks(
+    pieces,
+    cuts = plan$cut[-n],
+    by_time = by_time,
+    partial = status != 0L
+  )
+  seg <- out$segments
+
+  if (!is.null(state$turns)) {
+    turns <- state$turns
+    attr(turns, "timings") <- NULL
+    a <- assign_speakers(seg, turns, words = out$words, tokens = out$tokens)
+    seg <- a$segments
+    out$words <- a$words
+    out$tokens <- a$tokens
+    out$speakers <- turns
+  } else if (n > 1L && by_time && any(!is.na(seg$chunk_speaker))) {
+    turns <- bind_tbls(lapply(seq_len(n), function(k) {
+      s <- pieces[[k]]$segments
+      tibble::tibble(
+        chunk = rep(k, nrow(s)),
+        start = s$start,
+        end = s$end,
+        speaker_id = s$speaker_id
+      )
+    }))
+    map <- link_speakers(
+      turns,
+      tibble::tibble(from = plan$from[-1L], to = plan$to[-n])
+    )
+    map_key <- paste(map$chunk, map$chunk_speaker)
+    seg$speaker_id <- map$speaker_id[match(paste(seg$chunk, seg$chunk_speaker), map_key)]
+    if (nrow(out$speakers) > 0L) {
+      out$speakers$speaker_id <- map$speaker_id[
+        match(paste(out$speakers$chunk, out$speakers$speaker_id), map_key)
+      ]
+    }
+    cli::cli_warn(c(
+      "Speaker ids were linked across {n} chunks through their overlaps, and may split one person into several.",
+      "i" = "For ids that hold across the whole recording, pass {.code diarizer = \"Nemotron-3-Diarization\"}.",
+      "i" = "The model's own labels within each chunk are in {.code segments$chunk_speaker}."
+    ))
+  }
+
+  chunk_text <- vapply(pieces, function(p) p$text, character(1))
+  seg_text <- trimws(seg$text %||% character(0))
+  text <- if (by_time && length(seg_text) > 0L) {
+    paste(seg_text[nzchar(seg_text)], collapse = " ")
+  } else {
+    paste(trimws(chunk_text[nzchar(trimws(chunk_text))]), collapse = " ")
+  }
+
+  messages <- vapply(pieces, function(p) p$status_message, character(1))
+  first_bad <- which(status != 0L)[1L]
+  pick <- if (is.na(first_bad)) 1L else first_bad
+  truncated <- vapply(pieces, function(p) isTRUE(p$truncated), logical(1))
+  langs <- vapply(pieces, function(p) p$language, character(1))
+
+  timing_names <- names(pieces[[1L]]$timings)
+  timings <- lapply(stats::setNames(nm = timing_names), function(nm) {
+    v <- vapply(pieces, function(p) as.numeric(p$timings[[nm]] %||% NA), numeric(1))
+    if (all(is.na(v))) NA_real_ else sum(v, na.rm = TRUE)
+  })
+  if (!is.null(state$turns)) {
+    timings$diarize <- state$diarize_seconds
+  }
+
+  x <- list(
+    text = text,
+    raw_text = vapply(pieces, function(p) p$raw_text, character(1)),
+    language = c(langs[nzchar(langs)], "")[[1L]],
+    timestamp_kind = pieces[[1L]]$timestamp_kind,
+    segments = seg,
+    words = out$words,
+    tokens = out$tokens,
+    speakers = out$speakers,
+    timings = timings,
+    status = status[[pick]],
+    status_message = messages[[pick]],
+    aborted = any(vapply(pieces, function(p) isTRUE(p$aborted), logical(1))),
+    truncated = any(truncated),
+    chunks = tibble::tibble(
+      from = plan$from,
+      cut = plan$cut,
+      to = plan$to,
+      status = status,
+      status_message = messages,
+      truncated = truncated,
+      elapsed = state$elapsed
+    )
+  )
+  new_transcribe_result(x, audio_seconds = duration)
+}
+
+#' Validate what transcribe_long() passes on to transcribe_run()
+#'
+#' Done before anything is loaded or run, so a typo fails in a second rather
+#' than after a diarization.
+#' @noRd
+check_long_dots <- function(dots, diarize, call = rlang::caller_env()) {
+  nm <- names(dots) %||% rep("", length(dots))
+  if (any(!nzchar(nm))) {
+    cli::cli_abort("Arguments in {.arg ...} must be named.", call = call)
+  }
+  allowed <- setdiff(
+    names(formals(transcribe_run)),
+    c("session", "audio", "diarize", "progress")
+  )
+  bad <- setdiff(nm, allowed)
+  if (length(bad)) {
+    cli::cli_abort(
+      c(
+        "{.arg {bad}} {?is not an argument/are not arguments} of {.fn transcribe_run}.",
+        "i" = "{.fn transcribe_long} passes {.arg ...} on to it."
+      ),
+      call = call
+    )
+  }
+  if (identical(dots$task, "instruct")) {
+    cli::cli_abort(
+      c(
+        "{.fn transcribe_long} does not take {.code task = \"instruct\"}.",
+        "i" = "An instruction is answered per run, so each chunk would get its own answer."
+      ),
+      call = call
+    )
+  }
+  run_args <- intersect(nm, names(formals(build_run_opts)))
+  do.call(build_run_opts, c(dots[run_args], list(diarize = diarize)))
+  dots
+}
+
+#' @noRd
+check_seconds <- function(x, arg, positive = FALSE, call = rlang::caller_env()) {
+  ok <- is.numeric(x) && length(x) == 1L && is.finite(x) &&
+    (if (positive) x > 0 else x >= 0)
+  if (!ok) {
+    cli::cli_abort(
+      "{.arg {arg}} must be a single {if (positive) 'positive' else 'non-negative'} number of seconds.",
+      call = call
+    )
+  }
+  invisible(x)
+}
+
+#' How many times a failing chunk is halved: down to an eighth
+#' @noRd
+max_split_depth <- 3L
+
+#' Split a chunk in two at its quietest point, for a retry
+#'
+#' The split is searched in the middle half of the chunk's kept stretch, so
+#' neither half is tiny. Returns `NULL` for a chunk too short to split.
+#' @noRd
+split_chunk <- function(pcm, row, overlap_seconds, sample_rate = 16000) {
+  len <- row$cut - row$from
+  if (len < 2) {
+    return(NULL)
+  }
+  at <- quietest_point(
+    pcm,
+    row$from + len / 4,
+    row$cut - len / 4,
+    prefer = row$from + len / 2,
+    sample_rate = sample_rate
+  )
+  tibble::tibble(
+    from = c(row$from, at),
+    cut = c(at, row$cut),
+    to = c(min(at + overlap_seconds, row$to), row$to),
+    depth = rep(row$depth + 1L, 2L)
+  )
+}
+
 #' Centre of the quietest stretch of audio between two times
 #'
 #' Energy is the mean square over `frame_seconds` frames, summed over windows
@@ -98,16 +580,25 @@ shift_times <- function(x, by) {
 #' `pieces` are chunk results already shifted to recording time, `cuts` the
 #' `length(pieces) - 1` boundaries between them. Chunk k keeps the segments
 #' that start before cut k. A segment that straddles the cut is kept whole,
-#' and chunk k + 1 then drops its segments that start before that segment
-#' ends, which is where the overlap is deduplicated. Words and tokens follow
-#' their segment and are renumbered. With `by_time = FALSE` (no timestamps)
-#' the pieces are simply concatenated.
+#' and chunk k + 1 then drops its segments whose midpoint lies before that
+#' segment ends, which is where the overlap is deduplicated. (Dropping every
+#' segment that merely *starts* before it loses text whenever the models
+#' segment the overlap differently: whisper on jfk.wav in 4 s chunks lost
+#' "not what your country can do for you".) Words and tokens follow their
+#' segment and are renumbered. With `by_time = FALSE` (no timestamps) the
+#' pieces are simply concatenated.
+#'
+#' A `partial` piece (one that stopped before the end of its audio) closes its
+#' last segment at the end of that audio, whatever it actually covers. Its
+#' segment ends are therefore capped at its cut and do not hide the next
+#' piece's segments.
 #'
 #' @return A list of `segments` (with `chunk` and `chunk_speaker` added),
 #'   `words`, `tokens` and `speakers` (with `chunk` added).
 #' @noRd
-stitch_chunks <- function(pieces, cuts, by_time = TRUE) {
+stitch_chunks <- function(pieces, cuts, by_time = TRUE, partial = NULL) {
   n <- length(pieces)
+  partial <- partial %||% rep(FALSE, n)
   stopifnot(length(cuts) == max(0L, n - 1L))
   lo_cut <- c(-Inf, cuts)
   hi_cut <- c(cuts, Inf)
@@ -124,9 +615,13 @@ stitch_chunks <- function(pieces, cuts, by_time = TRUE) {
     speakers <- p$speakers %||% tibble::tibble()
 
     if (by_time) {
-      lo <- max(lo_cut[[k]], prev_end)
-      keep <- seg$start >= lo & seg$start < hi_cut[[k]]
+      mid <- (seg$start + seg$end) / 2
+      keep <- seg$start >= lo_cut[[k]] & seg$start < hi_cut[[k]] &
+        mid >= prev_end
       keep[is.na(keep)] <- FALSE
+      if (partial[[k]]) {
+        seg$end <- pmin(seg$end, hi_cut[[k]])
+      }
       if (any(keep)) {
         prev_end <- max(prev_end, seg$end[keep], na.rm = TRUE)
       }
@@ -166,11 +661,12 @@ stitch_chunks <- function(pieces, cuts, by_time = TRUE) {
       }
     }
 
-    if (nrow(speakers) > 0L) {
-      if (by_time) {
+    if (ncol(speakers) > 0L) {
+      if (by_time && nrow(speakers) > 0L) {
         ks <- speakers$start >= lo_cut[[k]] & speakers$start < hi_cut[[k]]
         speakers <- speakers[ks %in% TRUE, , drop = FALSE]
       }
+      # Added to empty tables too, so the pieces bind by name.
       speakers$chunk <- rep(k, nrow(speakers))
     }
 
@@ -396,7 +892,7 @@ assign_speakers <- function(segments, turns, words = NULL, tokens = NULL) {
   reindex_result(list(segments = out_seg, words = words, tokens = tokens))
 }
 
-#' The diarization speaker for each [start, end] interval
+#' The diarization speaker for each interval from `start` to `end`
 #' @noRd
 speaker_for <- function(start, end, turns) {
   n <- length(start)

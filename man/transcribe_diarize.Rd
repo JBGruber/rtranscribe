@@ -53,7 +53,8 @@ This is a different thing from \code{transcribe_run(diarize = TRUE)}, which asks
 a transcription model that can attribute speakers (MOSS-Transcribe-Diarize,
 for one) to label its own segments. A diarization model keeps speaker ids
 stable across a whole meeting, where a transcription model's ids only hold
-within one run.
+within one run. \code{\link[=transcribe_long]{transcribe_long()}} uses one that way, to give a chunked
+transcript speaker ids that hold from start to end.
 
 Models that serve this role report \code{"diarize"} in \code{model$roles}. Two are in
 \code{\link[=transcribe_models]{transcribe_models()}}: \code{"Nemotron-3-Diarization"} (up to 8 speakers, 109 MB)
@@ -66,4 +67,7 @@ turns <- transcribe_diarize("meeting.mp4", "Nemotron-3-Diarization")
 turns
 table(turns$speaker_id)
 \dontshow{\}) # examplesIf}
+}
+\seealso{
+\code{\link[=transcribe_long]{transcribe_long()}} to attach these speakers to a transcript.
 }
