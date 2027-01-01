@@ -1,7 +1,7 @@
 Package: rtranscribe
 Type: Package
 Title: Speech Recognition with 'transcribe.cpp'
-Version: 0.1.0
+Version: 0.6.0
 Authors@R: c(
     person("Johannes B.", "Gruber", , "johannes.gruber@gesis.org",
            role = c("aut", "cre", "cph")),
