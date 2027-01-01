@@ -51,7 +51,7 @@ transcribe_registry <- tibble::tibble(
 #'
 #' @noRd
 hf_gguf_models <- function(user = "handy-computer", quant = "Q8_0") {
-  rlang::check_installed("httr22", "when `refresh = TRUE`")
+  rlang::check_installed("httr2", "when `refresh = TRUE`")
 
   ua <- "rtranscribe (https://github.com/JBGruber/rtranscribe)"
   req <- httr2::request("https://huggingface.co/api/models")
