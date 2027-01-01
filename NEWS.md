@@ -1,3 +1,58 @@
+# rtranscribe (development version)
+
+## Long recordings
+
+* New `transcribe_long()` transcribes a long recording in chunks, with one
+  session. It cuts at quiet points, lets neighbouring chunks overlap by 30 s,
+  and stitches the pieces into one `transcribe_result`, with a `chunks`
+  tibble of each chunk's status and run time. A chunk whose decode loops or
+  runs out of budget is run again in halves. `checkpoint =` keeps finished
+  chunks in an `.rds` file, so an interrupted run resumes where it stopped.
+  One pass over an hour with MOSS-Transcribe-Diarize runs out of memory on a
+  GPU and takes hours on a CPU; in chunks it took under 5 minutes on an
+  integrated Radeon GPU.
+* With `diarizer =`, speaker ids come from one diarization of the whole
+  recording, so they hold across chunks. With word timestamps, segments are
+  split where the speaker changes, so a model that cannot diarize (Parakeet,
+  say) gets speakers too. Without a diarizer, the model's own labels are
+  linked through the overlaps, and a warning says this can split one person
+  into several ids.
+* New `transcribe_diarize()` runs a speaker-diarization model: who spoke
+  when, without text. `transcribe_models()` lists two,
+  `"Nemotron-3-Diarization"` (up to 8 speakers, 109 MB) and
+  `"diar_streaming_sortformer_4spk-v2.1"` (up to 4), and has a new `role`
+  column. Loaded models report their `roles`, and passing a diarization model
+  to a transcription function is an error that says where it goes.
+* Speaker diarization is now verified end to end, on a 60-minute meeting with
+  8 people.
+* `transcribe_run()` points at `transcribe_long()` where it would help:
+  a message before a run over 20 minutes on a model with a hard length limit
+  (once per session), a warning when a transcript is partial
+  (`OUTPUT_TRUNCATED`, `OUTPUT_REPETITION`), a hint on "out of memory" and
+  `INPUT_TOO_LONG` errors over 20 minutes, and a warning when a transcript
+  with status OK ends more than 3 minutes (and 5%) before the audio does.
+
+## transcribe.cpp v0.6.0
+
+* The bundled transcribe.cpp is updated from v0.1.3-4 to v0.6.0. It is much
+  faster on the CPU: a 10-minute MOSS chunk that took this package 22.6 min
+  took v0.6.0's own command-line tool 2.9 min. A decode stuck in a loop now stops with status `OUTPUT_REPETITION` and
+  returns its partial transcript, like `OUTPUT_TRUNCATED`, instead of running
+  to its budget.
+* New run options: `vocabulary` (terms to bias recognition towards),
+  `prompt` (context text), `transcript_style` (`"verbatim"` or `"clean"`) and
+  `task = "instruct"`. `transcribe_supports()` knows the matching features,
+  `"vocabulary"`, `"context_prompt"`, `"instruct"`, `"transcript_prefix"` and
+  `"transcript_style"`.
+* `transcribe_devices()` has a new `device_uuid` column. `backend = "rocm"` is
+  recognised but not bundled, and the error suggests Vulkan.
+* **Breaking:** `gpu_device` now counts rows of `transcribe_devices()` from 1,
+  and 0 still means automatic. It used to be a 0-based index into the device
+  registry, so the same number now picks the device one row earlier. A row
+  past the end is an error.
+* Bundles upstream's translation of the Silero VAD code (MIT), credited in
+  `LICENSE.note`.
+
 # rtranscribe 0.1.0
 
 First release: R bindings to
