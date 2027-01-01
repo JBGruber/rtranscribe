@@ -55,6 +55,127 @@ skip_without_stream_model <- function() {
   p
 }
 
+# Long-form diarization needs a model over 1 GB and a recording of most of an
+# hour, neither of which can ship, so the test takes both from the
+# environment:
+#
+#   RTRANSCRIBE_TEST_DIARIZE_MODEL  a model that can diarize, e.g.
+#                                   MOSS-Transcribe-Diarize-Q8_0.gguf
+#   RTRANSCRIBE_TEST_LONG_AUDIO     a recording of a conversation, at least
+#                                   45 min, at least two speakers, talking
+#                                   throughout (a meeting, not a lecture with
+#                                   long breaks)
+#   RTRANSCRIBE_TEST_BACKEND        optional, default "cpu"
+#   RTRANSCRIBE_TEST_THREADS        optional, default: the library's choice
+#                                   (8 on a 16-core machine, which makes an
+#                                   hour of audio take a long time)
+#   RTRANSCRIBE_TEST_LONG_KEEP      optional .rds path to keep the result, as
+#                                   a run takes long enough to be worth
+#                                   inspecting after a failure
+long_diarize_inputs <- function() {
+  model <- path.expand(Sys.getenv("RTRANSCRIBE_TEST_DIARIZE_MODEL", ""))
+  audio <- path.expand(Sys.getenv("RTRANSCRIBE_TEST_LONG_AUDIO", ""))
+  testthat::skip_if(
+    !nzchar(model) || !file.exists(model),
+    "no diarization model; set RTRANSCRIBE_TEST_DIARIZE_MODEL"
+  )
+  testthat::skip_if(
+    !nzchar(audio) || !file.exists(audio),
+    "no long recording; set RTRANSCRIBE_TEST_LONG_AUDIO"
+  )
+  testthat::skip_if_not_installed("av")
+  list(
+    model = model,
+    audio = audio,
+    backend = Sys.getenv("RTRANSCRIBE_TEST_BACKEND", "cpu"),
+    threads = if (nzchar(Sys.getenv("RTRANSCRIBE_TEST_THREADS"))) {
+      as.integer(Sys.getenv("RTRANSCRIBE_TEST_THREADS"))
+    },
+    keep = Sys.getenv("RTRANSCRIBE_TEST_LONG_KEEP", "")
+  )
+}
+
+# How much of a recording a diarized transcript actually covers. Takes a bare
+# segments table (start, end, text, speaker_id) rather than a result, so the
+# same yardstick can score transcripts from other builds, such as
+# transcribe-cli output parsed into a data frame.
+#
+# A transcript that "stops early" fails `tail_gap`; one that skips a stretch
+# in the middle fails `max_gap` and `min_window_words`; one whose clock drifts
+# or restarts fails `backwards`; a decode stuck in a loop fails `repeated`.
+long_transcript_report <- function(segments, duration, window = 600) {
+  seg <- segments[order(segments$start), , drop = FALSE]
+  n <- nrow(seg)
+  words <- lengths(strsplit(trimws(seg$text), "[[:space:]]+"))
+  words[!nzchar(trimws(seg$text))] <- 0L
+
+  # Words per window, by segment start. Only windows at least half full are
+  # judged, so a short tail window does not fail on its length alone.
+  breaks <- seq(0, duration + window, by = window)
+  bin <- findInterval(seg$start, breaks, rightmost.closed = TRUE)
+  per_window <- tabulate(bin, nbins = length(breaks) - 1L)
+  per_window_words <- vapply(
+    seq_along(per_window),
+    function(i) sum(words[bin == i]),
+    numeric(1)
+  )
+  win_len <- pmin(breaks[-1], duration) - breaks[-length(breaks)]
+  judged <- win_len >= window / 2
+
+  gaps <- if (n > 1) seg$start[-1] - cummax(seg$end)[-n] else numeric(0)
+  spk <- unique(stats::na.omit(seg$speaker_id))
+  txt <- trimws(tolower(seg$text))
+
+  list(
+    duration = duration,
+    n_segments = n,
+    n_words = sum(words),
+    n_speakers = length(spk),
+    first_start = if (n) min(seg$start) else NA_real_,
+    last_end = if (n) max(seg$end) else NA_real_,
+    tail_gap = if (n) duration - max(seg$end) else duration,
+    max_gap = if (length(gaps)) max(gaps) else NA_real_,
+    max_gap_at = if (length(gaps)) seg$end[which.max(gaps)] else NA_real_,
+    window_words = per_window_words[judged],
+    min_window_words = if (any(judged)) min(per_window_words[judged]) else 0,
+    # In original order: a timestamp that runs backwards is a clock reset.
+    backwards = sum(diff(segments$start) < -1),
+    out_of_range = sum(segments$start < 0 | segments$end > duration + 1),
+    repeated = if (n > 1) mean(txt[-1] == txt[-n] & nzchar(txt[-1])) else 0
+  )
+}
+
+# Assertions on a long_transcript_report(). Thresholds are loose on purpose:
+# the test is about whether a long recording gets transcribed to the end, not
+# about accuracy, which the short-clip tests and the published WERs cover.
+expect_long_transcript <- function(rep) {
+  mmss <- function(s) sprintf("%d:%02d", s %/% 60, round(s %% 60))
+  testthat::expect_gt(rep$n_segments, 0)
+  testthat::expect_lte(
+    rep$tail_gap,
+    max(180, 0.05 * rep$duration),
+    label = sprintf(
+      "untranscribed tail (transcript ends at %s of %s)",
+      mmss(rep$last_end),
+      mmss(rep$duration)
+    )
+  )
+  testthat::expect_lte(
+    rep$max_gap,
+    300,
+    label = sprintf("longest gap between segments (from %s)", mmss(rep$max_gap_at))
+  )
+  testthat::expect_gte(
+    rep$min_window_words,
+    50,
+    label = "fewest words in any 10-minute window"
+  )
+  testthat::expect_gte(rep$n_speakers, 2)
+  testthat::expect_equal(rep$backwards, 0, label = "timestamps running backwards")
+  testthat::expect_equal(rep$out_of_range, 0, label = "timestamps outside the audio")
+  testthat::expect_lt(rep$repeated, 0.05, label = "share of segments repeating the previous one")
+}
+
 sample_audio <- function(name = "jfk.wav") {
   wav <- system.file("extdata", name, package = "rtranscribe")
   testthat::skip_if(wav == "", "bundled sample not installed")
