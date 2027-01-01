@@ -47,6 +47,22 @@ namespace transcribe::parakeet {
 // per-head decoder dispatch in run().
 enum class HeadKind { TDT, RNNT, CTC };
 
+// Long-form local attention window, in encoder frames each side: NeMo's
+// rel_pos_local_attn [256, 256], the long-audio mode NVIDIA documents for
+// the family. Full-attention (Regular) GGUFs run it on every clip (it covers
+// clips up to 256 frames exactly); chunked_limited_with_rc (unified) GGUFs
+// run it offline above kOfflineFullAttentionMaxSeconds.
+constexpr int kLongformAttContext = 256;
+
+// Offline full-attention limit for chunked_limited_with_rc (unified)
+// GGUFs, in seconds of audio: longer offline clips run the
+// kLongformAttContext window (rationale and measurements at
+// parse_full_attention_max_seconds in model.cpp;
+// TRANSCRIBE_PARAKEET_FULL_ATTENTION_MAX_S overrides it per run). It also
+// caps one buffered-streaming window (left + chunk + right), which every
+// chunk re-encodes with full attention.
+constexpr double kOfflineFullAttentionMaxSeconds = 120.0;
+
 struct ParakeetHParams {
     HeadKind head_kind = HeadKind::TDT;
 
@@ -167,6 +183,36 @@ struct ParakeetHParams {
     // KV, default 10. After N consecutive zero-duration tokens on the same
     // frame, forces a +1 advance. 0 disables.
     int32_t tdt_max_symbols = 10;
+
+    // tdt_global_symbol_budget: kestrel's greedy loop. No per-frame cap;
+    // every decode step, blank or not, spends from one budget of
+    // tdt_max_symbols * T_valid, and a blank with duration 0 advances one
+    // frame. KV stt.parakeet.tdt.symbol_budget = "global"; absent /
+    // "per_frame" keeps the NeMo loop above.
+    bool tdt_global_symbol_budget = false;
+
+    // kestrel_length_masking: valid lengths from n_samples / hop, masks at
+    // every batch size (see ConvPolicy::pre_encode_mask_after_stride). KV
+    // stt.parakeet.encoder.length_masking = "kestrel" or "transformers";
+    // absent / "none" keeps NeMo masks only in variable-length batches.
+    bool kestrel_length_masking = false;
+    // Transformers uses the same floor-derived valid lengths, but clears
+    // the pointwise bias on padded frames before the next strided conv.
+    bool mask_after_pointwise   = false;
+
+    // Speech head on the subsampler output and the long-form pause
+    // segmenter it drives. has_vad_head is set when stt.parakeet.vad.hidden
+    // is present.
+    bool    has_vad_head            = false;
+    int32_t vad_hidden              = 0;
+    int32_t vad_context_kernel      = 0;
+    float   vad_speech_threshold    = 0.5f;
+    float   vad_min_speech_seconds  = 0.1f;
+    float   vad_min_gap_seconds     = 0.1f;
+    float   seg_max_segment_seconds = 30.0f;
+    float   seg_min_segment_seconds = 1.0f;
+    float   seg_min_pause_seconds   = 0.2f;
+    float   seg_scan_block_seconds  = 120.0f;
 
     // Frontend (mel feature extractor). The complete stt.frontend.* set
     // the converter emits and the C++ frontend reads; the loader gates on
@@ -373,6 +419,17 @@ struct ParakeetSpkKernel {
     ParakeetSpkKernelFF bg;   // enc.bg_spk_kernel.<L>.* (add_bg_spk_kernel)
 };
 
+// Speech head. PyTorch Conv1d [out, in, k] -> ggml ne
+// [k, in, out]: proj [1, d_model, H], ctx [K, H, H], out [1, H, 1].
+struct ParakeetVadHead {
+    ggml_tensor * proj_w = nullptr;
+    ggml_tensor * proj_b = nullptr;  // [H]
+    ggml_tensor * ctx_w  = nullptr;
+    ggml_tensor * ctx_b  = nullptr;  // [H]
+    ggml_tensor * out_w  = nullptr;
+    ggml_tensor * out_b  = nullptr;  // [1]
+};
+
 struct ParakeetWeights {
     ParakeetPreEncode              pre_encode;
     std::vector<ParakeetBlock>     blocks;       // hp.enc_n_layers entries
@@ -381,6 +438,7 @@ struct ParakeetWeights {
     ParakeetCtcHead                ctc_head;     // populated when head_kind=CTC
     ParakeetPromptMlp              prompt;       // populated when hp.has_prompt
     std::vector<ParakeetSpkKernel> spk_kernels;  // populated when hp.has_spk_kernel
+    ParakeetVadHead                vad;          // populated when hp.has_vad_head
 };
 
 // Walk the canonical tensor list, look up each tensor by name, validate

@@ -14,6 +14,10 @@
 namespace transcribe {
 
 class Loader;
+struct DiarizeOps;
+struct LangidOps;
+struct VadOps;
+struct TurnOps;
 
 // Per-family trait. Function pointers may be null when an entry point is
 // not yet implemented; the central dispatch converts null entries into
@@ -32,9 +36,15 @@ struct Arch {
     // Must be a NUL-terminated string with static lifetime.
     const char * name;
 
-    transcribe_status (*load)(Loader &                             loader,
-                              const transcribe_model_load_params * params,
-                              struct transcribe_model **           out_model);
+    // Header phase: the model from GGUF KVs alone; metadata_only stops here.
+    transcribe_status (*load_header)(Loader &                             loader,
+                                     const transcribe_model_load_params * params,
+                                     struct transcribe_model **           out_model);
+
+    // Weights phase: frontends, tensor catalog, backends and weights.
+    transcribe_status (*load_weights)(Loader &                             loader,
+                                      const transcribe_model_load_params * params,
+                                      struct transcribe_model *            model);
 
     transcribe_status (*init_context)(struct transcribe_model *         model,
                                       const transcribe_session_params * params,
@@ -129,10 +139,24 @@ struct Arch {
     // out of the guarantee). NULL is skipped; the generic header-size + kind
     // checks remain in force.
     transcribe_status (*run_validate)(const struct transcribe_session * ctx, const transcribe_run_params * params);
+
+    // Ops tables for the non-ASR roles; nullptr = role not implemented.
+    const DiarizeOps * diarize;
+    const LangidOps *  langid;
+    const VadOps *     vad;
+    const TurnOps *    turn;
 };
 
 // Look up an architecture by name. Returns nullptr if no registered
 // family matches.
 const Arch * find_arch(const char * name);
+
+// Called once on a freshly loaded model, before it reaches the caller.
+// Defaults roles to ASR when the family left it 0 and the arch has ASR hooks,
+// then checks that the mask is non-zero, has no unknown bits, and that every
+// set role is backed by the arch (init_context + run for ASR, a non-null ops
+// table otherwise). A violation is a family wiring bug: it is logged and the
+// load fails with TRANSCRIBE_ERR_NOT_IMPLEMENTED.
+transcribe_status resolve_roles(struct transcribe_model * model);
 
 }  // namespace transcribe

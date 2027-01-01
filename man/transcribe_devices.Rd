@@ -10,11 +10,14 @@ transcribe_devices()
 transcribe_backend_available(kind)
 }
 \arguments{
-\item{kind}{One of \code{"auto"}, \code{"cpu"}, \code{"cpu_accel"}, \code{"metal"}, \code{"vulkan"}
-or \code{"cuda"}.}
+\item{kind}{One of \code{"auto"}, \code{"cpu"}, \code{"cpu_accel"}, \code{"metal"}, \code{"vulkan"},
+\code{"cuda"} or \code{"rocm"}.}
 }
 \value{
 \code{transcribe_devices()} returns a tibble with one row per device.
+The row number is what \code{gpu_device} in \code{\link[=transcribe_load_model]{transcribe_load_model()}}
+selects. \code{device_id} (the PCI bus id) and \code{device_uuid} identify a device
+across sessions, where the backend reports them.
 \code{transcribe_backend_available()} returns a single logical.
 }
 \description{

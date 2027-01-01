@@ -10,6 +10,9 @@ build_run_opts <- function(
   pnc = NULL,
   itn = NULL,
   diarize = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL
@@ -20,8 +23,26 @@ build_run_opts <- function(
       "i" = "See {.fn whisper_options}, {.fn parakeet_stream_options}, {.fn moonshine_streaming_options}."
     ))
   }
+  task <- match_opt(task, c("transcribe", "translate", "instruct"))
+  if (
+    !is.null(vocabulary) &&
+      (!is.character(vocabulary) || anyNA(vocabulary) || !all(nzchar(vocabulary)))
+  ) {
+    cli::cli_abort(
+      "{.arg vocabulary} must be a character vector of non-empty terms, not {.obj_type_friendly {vocabulary}}."
+    )
+  }
+  if (!is.null(prompt) && (!is.character(prompt) || length(prompt) != 1L || is.na(prompt))) {
+    cli::cli_abort("{.arg prompt} must be a single string, not {.obj_type_friendly {prompt}}.")
+  }
+  if (identical(task, "instruct") && (is.null(prompt) || !nzchar(prompt))) {
+    cli::cli_abort(c(
+      "{.code task = \"instruct\"} needs an instruction in {.arg prompt}.",
+      "i" = "For example {.code prompt = \"Summarise the recording.\"}."
+    ))
+  }
   list(
-    task = match_opt(task, c("transcribe", "translate")),
+    task = task,
     language = language,
     target_language = target_language,
     timestamps = match_opt(
@@ -31,6 +52,13 @@ build_run_opts <- function(
     pnc = as_tristate(pnc, "pnc"),
     itn = as_tristate(itn, "itn"),
     diarize = as_tristate(diarize, "diarize"),
+    vocabulary = if (length(vocabulary)) vocabulary,
+    prompt = prompt,
+    transcript_style = match_opt(
+      transcript_style %||% "default",
+      c("default", "verbatim", "clean"),
+      "transcript_style"
+    ),
     keep_special_tags = isTRUE(keep_special_tags),
     spec_k_drafts = check_scalar_int(spec_k_drafts) %||% -1L,
     family = family
@@ -47,8 +75,11 @@ build_run_opts <- function(
 #' @param audio A numeric vector of 16 kHz mono PCM samples in `[-1, 1]`, or a
 #'   path to an audio file (decoded with [transcribe_read_audio()], which needs
 #'   the `av` package).
-#' @param task `"transcribe"` (default) or `"translate"`. Translation requires
-#'   a model whose capabilities declare support for it.
+#' @param task `"transcribe"` (default), `"translate"` or `"instruct"`.
+#'   Translation requires a model whose capabilities declare support for it.
+#'   `"instruct"` answers the instruction in `prompt` about the audio, and
+#'   needs `transcribe_supports(model, "instruct")`; only `text` and
+#'   `raw_text` are guaranteed in its result.
 #' @param language Source-language hint as a short code such as `"en"` or
 #'   `"de"`. `NULL` (default) autodetects when the model supports it.
 #' @param target_language Target language for `task = "translate"`.
@@ -61,6 +92,16 @@ build_run_opts <- function(
 #'   `transcribe_supports(model, "diarization")` is `TRUE`.
 #' @param pnc,itn Punctuation/capitalisation and inverse text normalisation
 #'   toggles. `TRUE`/`FALSE`, or `NULL` (default) for the family default.
+#' @param vocabulary A character vector of custom terms (names, jargon) to
+#'   bias recognition towards, most important first. Ignored with a warning
+#'   unless `transcribe_supports(model, "vocabulary")`.
+#' @param prompt Context text that conditions the transcript, for models where
+#'   `transcribe_supports(model, "context_prompt")`; under
+#'   `task = "instruct"`, the instruction itself.
+#' @param transcript_style `"verbatim"` keeps fillers, repetitions and false
+#'   starts; `"clean"` removes them. `NULL` (default) is the model's own
+#'   default. Only models where `transcribe_supports(model,
+#'   "transcript_style")` act on it.
 #' @param keep_special_tags Keep special vocabulary tags such as `<|...|>` in
 #'   the returned text. Defaults to `FALSE`; the unprocessed decode is always
 #'   available as `result$raw_text`.
@@ -135,6 +176,9 @@ transcribe_run <- function(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -153,6 +197,9 @@ transcribe_run <- function(
     pnc = pnc,
     itn = itn,
     diarize = diarize,
+    vocabulary = vocabulary,
+    prompt = prompt,
+    transcript_style = transcript_style,
     keep_special_tags = keep_special_tags,
     spec_k_drafts = spec_k_drafts,
     family = family
@@ -213,6 +260,9 @@ transcribe_run_batch <- function(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -256,6 +306,9 @@ transcribe_run_batch <- function(
     pnc = pnc,
     itn = itn,
     diarize = diarize,
+    vocabulary = vocabulary,
+    prompt = prompt,
+    transcript_style = transcript_style,
     keep_special_tags = keep_special_tags,
     spec_k_drafts = spec_k_drafts,
     family = family
@@ -335,6 +388,9 @@ transcribe <- function(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -355,6 +411,9 @@ transcribe <- function(
     diarize = diarize,
     pnc = pnc,
     itn = itn,
+    vocabulary = vocabulary,
+    prompt = prompt,
+    transcript_style = transcript_style,
     keep_special_tags = keep_special_tags,
     spec_k_drafts = spec_k_drafts,
     family = family,

@@ -25,7 +25,7 @@ Distribution is GitHub + r-universe. **Not CRAN** yet, which is why the
 | `R/` | The whole R API, ~1.9k lines, one file per concern |
 | `src/transcribe_glue.cpp` | The only hand-written C++ (~1.1k lines). All `[[Rcpp::export]]` entry points |
 | `src/RcppExports.cpp`, `R/RcppExports.R` | Generated — never edit by hand |
-| `src/transcribe-cpp/` | Vendored upstream tree (16 MB: CPU plus the Vulkan/CUDA/Metal sources, only CPU is compiled by default), plus `VENDOR` provenance |
+| `src/transcribe-cpp/` | Vendored upstream tree (21 MB: CPU plus the Vulkan/CUDA/Metal sources, only CPU is compiled by default), plus `VENDOR` provenance |
 | `src/Makevars.in`, `Makevars.win.in` | Templates; `configure` substitutes `@PKG_LIBS@` / `@VENDOR_INC@` |
 | `configure`, `cleanup` | Drive the CMake build and tear it down. `.win` variants are unproven |
 | `tools/vendor.sh` | Re-syncs the vendored tree from an upstream ref |
@@ -104,8 +104,8 @@ The same abort callback doubles as the **only** progress hook there is, which
 is why `transcribe_run(progress =)` shows a spinner and not a percentage:
 
 - The C API has no progress callback. `transcribe_run_params` carries no such
-  field — verified identical from the pinned `v0.1.3-4` all the way to
-  upstream HEAD — and nothing upstream logs a percentage.
+  field (verified absent from `v0.1.3-4` through the vendored `v0.6.0`),
+  and nothing upstream logs a percentage.
 - The position *exists* but never escapes. Whisper's seek loop
   (`arch/whisper/model.cpp`) is `while (seek < total_mel_frames)` with the
   abort poll at the top, so `seek / total_mel_frames` is the fraction. Every
@@ -146,9 +146,10 @@ because the poll fires every decode step). Constraints that are not obvious:
   prefill still running four minutes later, with no tick at any point.
   MOSS on `jfk.wav` was already blank for 43 s of 67 s. So the gap is worst
   on long audio, where progress matters most, and Ctrl-C is dead for the same
-  stretch. Upstream HEAD (`c1fee503`) chunks the prefill (`prefill_chunked()`,
+  stretch. The vendored `v0.6.0` chunks the prefill (`prefill_chunked()`,
   from 80c7011) but polls neither between prefill chunks nor between encoder
-  chunks, so re-vendoring does not fix this. The upstream fix is one
+  chunks (`arch/moss/model.cpp` polls once before the run and once per
+  decode step). The upstream fix is one
   `poll_abort()` in each of those two loops.
 - **The line is therefore drawn before the native call**, not on the first
   tick. `run_ticker()` creates the bar with status `ticker_waiting`
@@ -246,7 +247,7 @@ anything else is deleted), so a new upstream backend cannot silently slip into
 the tarball. Sources being present is not the same as being compiled — see the
 GPU backends section above. It records
 url/ref/describe/sha/abihash in `src/transcribe-cpp/VENDOR`. Currently pinned at
-`v0.1.3-4-gb6a6aca`, abihash `d67a9bd78b964445`.
+`v0.6.0` (`fcdf11c`), abihash `bbf5386cbd965136`.
 
 After re-vendoring, check `include/transcribe.abihash` against the recorded
 value — a change there means the glue may need updating.

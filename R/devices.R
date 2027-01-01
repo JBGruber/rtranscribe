@@ -29,10 +29,13 @@ transcribe_version <- function() {
 #' present, so a Vulkan build on a machine with no Vulkan driver still answers
 #' `FALSE`.
 #'
-#' @param kind One of `"auto"`, `"cpu"`, `"cpu_accel"`, `"metal"`, `"vulkan"`
-#'   or `"cuda"`.
+#' @param kind One of `"auto"`, `"cpu"`, `"cpu_accel"`, `"metal"`, `"vulkan"`,
+#'   `"cuda"` or `"rocm"`.
 #'
 #' @return `transcribe_devices()` returns a tibble with one row per device.
+#'   The row number is what `gpu_device` in [transcribe_load_model()]
+#'   selects. `device_id` (the PCI bus id) and `device_uuid` identify a device
+#'   across sessions, where the backend reports them.
 #'   `transcribe_backend_available()` returns a single logical.
 #'
 #' @examples
@@ -48,6 +51,7 @@ transcribe_devices <- function() {
       description = character(0),
       kind = character(0),
       device_id = character(0),
+      device_uuid = character(0),
       device_type = character(0),
       memory_total = numeric(0),
       memory_free = numeric(0)
@@ -58,6 +62,7 @@ transcribe_devices <- function() {
     description = vapply(devs, function(d) d$description, character(1)),
     kind = vapply(devs, function(d) d$kind, character(1)),
     device_id = vapply(devs, function(d) d$device_id, character(1)),
+    device_uuid = vapply(devs, function(d) d$device_uuid, character(1)),
     device_type = vapply(devs, function(d) d$device_type, character(1)),
     memory_total = vapply(devs, function(d) d$memory_total, numeric(1)),
     memory_free = vapply(devs, function(d) d$memory_free, numeric(1))
@@ -69,7 +74,7 @@ transcribe_devices <- function() {
 transcribe_backend_available <- function(kind) {
   kind <- match_opt(
     kind,
-    c("auto", "cpu", "cpu_accel", "metal", "vulkan", "cuda")
+    c("auto", "cpu", "cpu_accel", "metal", "vulkan", "cuda", "rocm")
   )
   cpp_backend_available(kind)
 }

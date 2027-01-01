@@ -389,6 +389,15 @@ if [ -f "$MANIFEST" ]; then
   for f in $(json_array "$MANIFEST" frameworks); do
     SYSLIBS="$SYSLIBS -framework ${f}"
   done
+  # Absolute paths to shared SDK libraries (since v0.6.0: ROCm's amdhip64,
+  # rocblas, hipblas) and raw linker flags. Both are empty for the backends
+  # this package builds, but a manifest that lists them means them.
+  for f in $(json_array "$MANIFEST" library_paths); do
+    SYSLIBS="$SYSLIBS ${f}"
+  done
+  for f in $(json_array "$MANIFEST" link_flags); do
+    SYSLIBS="$SYSLIBS ${f}"
+  done
 fi
 
 if [ -z "$SYSLIBS" ]; then

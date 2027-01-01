@@ -30,6 +30,7 @@ Other contributors:
   \item The ggml authors (Bundled 'ggml' sources) [copyright holder]
   \item Rich Geldreich and Tenacious Software LLC (Bundled 'miniz' sources) [copyright holder]
   \item Mozilla Foundation (Bundled 'llamafile' tinyBLAS sources) [copyright holder]
+  \item Silero Team (Bundled 'Silero VAD' segmentation code) [copyright holder]
 }
 
 }

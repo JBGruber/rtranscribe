@@ -38,3 +38,26 @@ test_that("unsupported backends are reported before loading", {
     "device is available"
   )
 })
+
+test_that("ROCm is reported as not bundled", {
+  skip_if(transcribe_backend_available("rocm"), "ROCm build")
+  tmp <- dummy_gguf()
+  on.exit(unlink(tmp))
+  expect_error(
+    transcribe_load_model(tmp, backend = "rocm"),
+    "does not bundle"
+  )
+})
+
+test_that("a device row past the registry is an error, not automatic selection", {
+  # NULL is the library's "choose for me" sentinel, so an out-of-range row
+  # must fail here instead of quietly becoming NULL.
+  tmp <- dummy_gguf()
+  on.exit(unlink(tmp))
+  n <- nrow(transcribe_devices())
+  expect_error(
+    transcribe_load_model(tmp, gpu_device = n + 1L),
+    "out of range"
+  )
+  expect_error(transcribe_load_model(tmp, gpu_device = -1L), "out of range")
+})

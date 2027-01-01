@@ -12,7 +12,9 @@ Authors@R: c(
     person("Rich Geldreich and Tenacious Software LLC", role = "cph",
            comment = "Bundled 'miniz' sources"),
     person("Mozilla Foundation", role = "cph",
-           comment = "Bundled 'llamafile' tinyBLAS sources")
+           comment = "Bundled 'llamafile' tinyBLAS sources"),
+    person("Silero Team", role = "cph",
+           comment = "Bundled 'Silero VAD' segmentation code")
   )
 Description: Bindings to 'transcribe.cpp', a C++ automatic speech
     recognition library supporting many model families (Whisper, Parakeet,
@@ -50,4 +52,4 @@ SystemRequirements: cmake (>= 3.16), C++17, GNU make; optionally the Vulkan
 Config/testthat/edition: 3
 Roxygen: list(markdown = TRUE)
 Biarch: false
-Config/roxygen2/version: 8.1.0
+Config/roxygen2/version: 8.1.2

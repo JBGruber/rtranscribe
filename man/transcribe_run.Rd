@@ -14,6 +14,9 @@ transcribe_run(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -29,8 +32,11 @@ transcribe_run(
 path to an audio file (decoded with \code{\link[=transcribe_read_audio]{transcribe_read_audio()}}, which needs
 the \code{av} package).}
 
-\item{task}{\code{"transcribe"} (default) or \code{"translate"}. Translation requires
-a model whose capabilities declare support for it.}
+\item{task}{\code{"transcribe"} (default), \code{"translate"} or \code{"instruct"}.
+Translation requires a model whose capabilities declare support for it.
+\code{"instruct"} answers the instruction in \code{prompt} about the audio, and
+needs \code{transcribe_supports(model, "instruct")}; only \code{text} and
+\code{raw_text} are guaranteed in its result.}
 
 \item{language}{Source-language hint as a short code such as \code{"en"} or
 \code{"de"}. \code{NULL} (default) autodetects when the model supports it.}
@@ -48,6 +54,18 @@ the model's own default. Only meaningful for models where
 
 \item{pnc, itn}{Punctuation/capitalisation and inverse text normalisation
 toggles. \code{TRUE}/\code{FALSE}, or \code{NULL} (default) for the family default.}
+
+\item{vocabulary}{A character vector of custom terms (names, jargon) to
+bias recognition towards, most important first. Ignored with a warning
+unless \code{transcribe_supports(model, "vocabulary")}.}
+
+\item{prompt}{Context text that conditions the transcript, for models where
+\code{transcribe_supports(model, "context_prompt")}; under
+\code{task = "instruct"}, the instruction itself.}
+
+\item{transcript_style}{\code{"verbatim"} keeps fillers, repetitions and false
+starts; \code{"clean"} removes them. \code{NULL} (default) is the model's own
+default. Only models where \code{transcribe_supports(model, "transcript_style")} act on it.}
 
 \item{keep_special_tags}{Keep special vocabulary tags such as \verb{<|...|>} in
 the returned text. Defaults to \code{FALSE}; the unprocessed decode is always

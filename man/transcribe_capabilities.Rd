@@ -13,7 +13,9 @@ transcribe_supports(model, feature)
 \item{model}{A \code{transcribe_model} from \code{\link[=transcribe_load_model]{transcribe_load_model()}}.}
 
 \item{feature}{One of \code{"initial_prompt"}, \code{"temperature_fallback"},
-\code{"long_form"}, \code{"cancellation"}, \code{"pnc"}, \code{"itn"} or \code{"diarization"}.}
+\code{"long_form"}, \code{"cancellation"}, \code{"pnc"}, \code{"itn"}, \code{"diarization"},
+\code{"vocabulary"}, \code{"context_prompt"}, \code{"instruct"}, \code{"transcript_prefix"}
+or \code{"transcript_style"}.}
 }
 \value{
 \code{transcribe_capabilities()} returns a list. \code{transcribe_supports()}

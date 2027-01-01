@@ -42,6 +42,8 @@ namespace {
 
 namespace conf = transcribe::conformer;
 
+constexpr int kWindowedChunkMinWindowCount = 12;
+
 // ----- Per-family depthwise dispatch policy -----
 //
 // In-block depthwise conv uses the direct conv_2d_dw path on every
@@ -258,13 +260,26 @@ ggml_tensor * build_spk_kernel_ff(ggml_context * ctx, ggml_tensor * x, const Par
     return y;
 }
 
-// Single-speaker mode applies the speaker kernel to x and the background
-// kernel to zeros. The latter reduces to a per-channel constant broadcast
-// over time.
+// Speaker-kernel layer-0 injection (NeMo SpeakerKernelMixin pre-layer hook).
+//
+// Single-speaker mode (spk_mask == nullptr) mirrors spk_targets=None:
+// the speaker kernel sees x unmasked (mask defaults to all-ones) and the
+// background kernel sees zeros (bg default_value=0.0), which reduces to a
+// per-channel constant broadcast over time. This path is byte-identical
+// to the shipped single-speaker graph.
+//
+// Multitalker mode (spk_mask/bg_mask ne=[1, T] f32) mirrors
+// mask_with_speaker_targets: x_spk = FF_spk(x * m_spk) added to x, then
+// x_bg = FF_bg(x' * m_bg) added on the UPDATED x' (NeMo applies the bg
+// kernel after the spk residual), with m_spk the target speaker's raw
+// per-frame sigmoids and m_bg the binarized union of the other active
+// speakers.
 ggml_tensor * apply_spk_kernel_injection(ggml_context *          ctx,
                                          ggml_tensor *           x,
                                          const ParakeetWeights & w,
-                                         const ParakeetHParams & hp) {
+                                         const ParakeetHParams & hp,
+                                         ggml_tensor *           spk_mask = nullptr,
+                                         ggml_tensor *           bg_mask  = nullptr) {
     if (!hp.has_spk_kernel) {
         return x;
     }
@@ -272,14 +287,23 @@ ggml_tensor * apply_spk_kernel_injection(ggml_context *          ctx,
         if (kernel.layer != 0) {
             continue;  // loader rejects non-zero layers; defensive
         }
-        ggml_tensor * x_spk = build_spk_kernel_ff(ctx, x, kernel.spk);
-        x                   = ggml_add(ctx, x, x_spk);
-        if (kernel.has_bg) {
-            // W3_bg * relu(b0_bg) + b3_bg is broadcast over time.
-            ggml_tensor * hb   = ggml_relu(ctx, kernel.bg.lin0_b);
-            ggml_tensor * c_bg = ggml_mul_mat(ctx, kernel.bg.lin3_w, hb);
-            c_bg               = ggml_add(ctx, c_bg, kernel.bg.lin3_b);
-            x                  = ggml_add(ctx, x, c_bg);
+        if (spk_mask == nullptr) {
+            ggml_tensor * x_spk = build_spk_kernel_ff(ctx, x, kernel.spk);
+            x                   = ggml_add(ctx, x, x_spk);
+            if (kernel.has_bg) {
+                // W3_bg * relu(b0_bg) + b3_bg is broadcast over time.
+                ggml_tensor * hb   = ggml_relu(ctx, kernel.bg.lin0_b);
+                ggml_tensor * c_bg = ggml_mul_mat(ctx, kernel.bg.lin3_w, hb);
+                c_bg               = ggml_add(ctx, c_bg, kernel.bg.lin3_b);
+                x                  = ggml_add(ctx, x, c_bg);
+            }
+        } else {
+            ggml_tensor * x_spk = build_spk_kernel_ff(ctx, ggml_mul(ctx, x, spk_mask), kernel.spk);
+            x                   = ggml_add(ctx, x, x_spk);
+            if (kernel.has_bg && bg_mask != nullptr) {
+                ggml_tensor * x_bg = build_spk_kernel_ff(ctx, ggml_mul(ctx, x, bg_mask), kernel.bg);
+                x                  = ggml_add(ctx, x, x_bg);
+            }
         }
     }
     return x;
@@ -295,20 +319,27 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
                                  const char *                       backend_name,
                                  const BufferedStreamMaskOverride * buf_mask,
                                  int                                n_batch,
-                                 bool                               batch_var_len) {
+                                 bool                               batch_var_len,
+                                 bool                               spk_supervision,
+                                 int                                mt_keep_frames) {
     if (n_batch < 1) {
         n_batch = 1;
     }
-    const bool       var_len_masks = batch_var_len && n_batch > 1;
+    const bool       var_len_masks = batch_var_len && (n_batch > 1 || hp.kestrel_length_masking);
     conf::ConvPolicy policy{};
-    policy.direct_pw               = conf::detect_direct_pw(backend_name);
-    policy.direct_dw_in_block      = detect_direct_dw_in_block(backend_name);
-    policy.direct_dw_in_pre_encode = detect_direct_dw_in_pre_encode(backend_name);
+    // A 1x1 pointwise conv cannot mix time frames, so masking after its
+    // ReLU also implements Transformers' mask-after-every-conv semantics.
+    policy.pre_encode_mask_after_stride = hp.kestrel_length_masking && !hp.mask_after_pointwise;
+    policy.pre_encode_f32_pointwise     = hp.kestrel_length_masking;
+    policy.direct_pw                    = conf::detect_direct_pw(backend_name);
+    policy.direct_conv0_in_pre_encode   = true;
+    policy.direct_dw_in_block           = detect_direct_dw_in_block(backend_name);
+    policy.direct_dw_in_pre_encode      = detect_direct_dw_in_pre_encode(backend_name);
     // Cache-aware streaming (NeMo causal_downsampling=true) uses
     // CausalConv2D for the pre-encode subsample (left=k-1, right=stride-1).
     // Inferred from the attention style — only ChunkedLimited is causal.
     // Independent of the conformer conv-module's conv_context.
-    policy.causal_pre_encode       = (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited);
+    policy.causal_pre_encode = (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited);
 
     EncoderBuild eb{};
 
@@ -360,9 +391,11 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
                                              /*name_prefix=*/"enc.pre_encode",
                                              /*error_tag=*/"parakeet", mask_pre_encode ? &pe_masks : nullptr);
     if (mask_pre_encode) {
-        eb.pre_encode_mask_s1_in = pe_masks.mask_s1;
-        eb.pre_encode_mask_s2_in = pe_masks.mask_s2;
-        eb.pre_encode_mask_s3_in = pe_masks.mask_s3;
+        eb.pre_encode_mask_s1_in   = pe_masks.mask_s1;
+        eb.pre_encode_mask_s2_in   = pe_masks.mask_s2;
+        eb.pre_encode_mask_s3_in   = pe_masks.mask_s3;
+        eb.pre_encode_extent_s2_in = pe_masks.mask_s2_extent;
+        eb.pre_encode_extent_s3_in = pe_masks.mask_s3_extent;
     }
     if (x == nullptr) {
         // build_pre_encode already logged the diagnostic.
@@ -386,9 +419,40 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         x                 = conf::named(x, "enc.pre_encode.xscaled");
     }
 
-    // NeMo applies the optional layer-0 injection after xscaling.
+    // NeMo applies the optional layer-0 injection after xscaling. With
+    // spk_supervision (multitalker bundle, n_batch == 1), the per-frame
+    // speaker/background masks become graph inputs the driver fills from
+    // the embedded diarizer's predictions.
+    // Kernel-mode chunk gating: keep only the target speaker's active
+    // chunks (reference cache_gating — inactive chunks never reach that
+    // speaker's conformer/decoder, and its attention context spans its
+    // own kept history, matching the per-speaker streaming caches).
+    // Applied after the continuous pre_encode + xscaling, before the
+    // layer-0 injection, exactly where the reference gathers instances.
+    if (spk_supervision && n_batch == 1 && mt_keep_frames > 0) {
+        ggml_tensor * keep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, mt_keep_frames);
+        ggml_set_name(keep, "mt_keep.in");
+        ggml_set_input(keep);
+        eb.mt_keep_in = keep;
+        x             = ggml_get_rows(ctx, x, keep);
+        x             = conf::named(x, "enc.pre_encode.mt_gathered");
+    }
+
     if (hp.has_spk_kernel) {
-        x = apply_spk_kernel_injection(ctx, x, w, hp);
+        ggml_tensor * spk_mask = nullptr;
+        ggml_tensor * bg_mask  = nullptr;
+        if (spk_supervision && n_batch == 1) {
+            const int64_t T_inj = x->ne[1];
+            spk_mask            = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T_inj);
+            ggml_set_name(spk_mask, "spk_mask.in");
+            ggml_set_input(spk_mask);
+            bg_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T_inj);
+            ggml_set_name(bg_mask, "bg_mask.in");
+            ggml_set_input(bg_mask);
+            eb.spk_mask_in = spk_mask;
+            eb.bg_mask_in  = bg_mask;
+        }
+        x = apply_spk_kernel_injection(ctx, x, w, hp, spk_mask, bg_mask);
         x = conf::named(x, "enc.pre_encode.spk_injected");
     }
 
@@ -404,26 +468,86 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         // pos_emb input, ne = [d_model, pos_len, 1, 1] (numpy
         // (pos_len, d_model)), filled by the driver. Local attention
         // (Regular, both contexts >= 0) shortens pos_len to (left+right+1)
-        // (NeMo LocalAttRelPositionalEncoding); ChunkedLimited keeps the
-        // full 2T-1 and uses a separate mask. ChunkedLimitedWithRc engages
-        // the mask only when buf_mask is non-null (offline runs full attn).
+        // (NeMo LocalAttRelPositionalEncoding). Long ChunkedLimited and
+        // Regular-local runs, batched or not, use the exact bounded
+        // query/key geometry; shorter runs retain the dense reference
+        // graph. ChunkedLimitedWithRc engages its dense mask only when
+        // buf_mask is non-null (offline runs full attention).
         const bool is_chunked =
             (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited) ||
             (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimitedWithRc && buf_mask != nullptr);
-        const bool    is_local_pe = (!is_chunked) && (hp.enc_att_context_left >= 0 && hp.enc_att_context_right >= 0);
-        const int64_t pos_len     = is_local_pe ?
-                                        static_cast<int64_t>(hp.enc_att_context_left + hp.enc_att_context_right + 1) :
-                                        (2 * T_enc - 1);
-        eb.pos_emb_in             = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.enc_d_model, pos_len);
+        // A Regular-local band that already covers every (q, k) pair is full
+        // attention: run the full-attention graph (bit-identical to a -1/-1
+        // checkpoint) instead of a 2L+1-row pos table that is sliced back.
+        const bool band_covers_all = (!is_chunked) && hp.enc_att_context_left >= 0 && hp.enc_att_context_right >= 0 &&
+                                     T_enc - 1 <= std::min(hp.enc_att_context_left, hp.enc_att_context_right);
+        eb.full_attention_shortcut = band_covers_all;
+        const bool is_local_hp =
+            !band_covers_all && (!is_chunked) && (hp.enc_att_context_left >= 0 && hp.enc_att_context_right >= 0);
+        // Bounded-window geometry (query block C, keys W starting at
+        // n*C - left). ChunkedLimited: C = chunk, left = left_chunks*C.
+        // Regular-local [L, R]: C is a power of two near (L+R+1)/4, which
+        // bounds the masked-out work per block at ~25% while replicating
+        // K/V about five times.
+        int win_chunk = 0;
+        int win_left  = 0;
+        int win_keys  = 0;
+        if (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited &&
+            hp.enc_att_context_right >= 0 && hp.enc_att_context_left >= 0) {
+            win_chunk = hp.enc_att_context_right + 1;
+            win_left  = (hp.enc_att_context_left / win_chunk) * win_chunk;
+            win_keys  = win_left + win_chunk;
+        } else if (is_local_hp && hp.enc_att_context_right <= hp.enc_att_context_left) {
+            // The K/V windows come from a symmetric left-padded im2col, which
+            // only yields every block's window when right <= left. Wider
+            // right contexts (reachable only via the validation override;
+            // no shipped checkpoint has one) stay on the dense local graph.
+            const int span = hp.enc_att_context_left + hp.enc_att_context_right + 1;
+            win_chunk      = 16;
+            while (win_chunk * 8 < span && win_chunk < 256) {
+                win_chunk *= 2;
+            }
+            win_left = hp.enc_att_context_left;
+            win_keys = hp.enc_att_context_left + win_chunk + hp.enc_att_context_right;
+        }
+        // Window materialization has a fixed reshape/im2col cost. For the
+        // chunked streaming models keep the dense graph below the measured
+        // crossover so short requests do not regress. The dense Regular-local
+        // graph pads its scores to the full [2T-1, T, H] shape (24 GB of
+        // scratch at 305 s), so it only stays dense while the band still
+        // covers most of the sequence.
+        const int64_t min_windows = is_local_hp ? 1 : kWindowedChunkMinWindowCount;
+        const bool    windowed    = win_chunk > 0 && T_enc > min_windows * static_cast<int64_t>(win_keys);
+        if (!windowed) {
+            win_chunk = win_left = win_keys = 0;
+        }
+        eb.window_chunk           = win_chunk;
+        eb.window_left            = win_left;
+        eb.window_keys            = win_keys;
+        // Dense Regular-local keeps NeMo's (left+right+1) pos table and the
+        // in-graph band padding; the windowed graph carries its own band.
+        const bool    is_local_pe = is_local_hp && !windowed;
+        const int64_t pos_len =
+            windowed    ? static_cast<int64_t>(win_keys + win_chunk - 1) :
+            is_local_pe ? static_cast<int64_t>(hp.enc_att_context_left + hp.enc_att_context_right + 1) :
+                          (2 * T_enc - 1);
+        eb.pos_emb_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.enc_d_model, pos_len);
         ggml_set_name(eb.pos_emb_in, "pos_emb.in");
         ggml_set_input(eb.pos_emb_in);
 
-        // ChunkedLimited mask. [T_enc, T_enc, 1, 1] F32; the driver
-        // fills it host-side after the compute buffer is allocated.
-        // Broadcasts across heads inside rel_pos_mhsa.
+        // Attention mask. The dense ChunkedLimited graph uses
+        // [T_enc,T_enc,1,1]. The bounded graph (chunked or local) uses
+        // [win_keys,win_chunk,1,n_chunks*n_batch], one slab per utterance,
+        // and carries the band, the sequence edges and each utterance's
+        // padded tail; the driver fills it host-side.
         ggml_tensor * chunked_mask_in = nullptr;
-        if (is_chunked) {
-            chunked_mask_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T_enc, T_enc, 1, 1);
+        if (is_chunked || windowed) {
+            if (windowed) {
+                const int64_t n_chunks = (T_enc + win_chunk - 1) / win_chunk;
+                chunked_mask_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, win_keys, win_chunk, 1, n_chunks * n_batch);
+            } else {
+                chunked_mask_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T_enc, T_enc, 1, 1);
+            }
             ggml_set_name(chunked_mask_in, "attn.chunked_mask.in");
             ggml_set_input(chunked_mask_in);
             eb.chunked_mask_in = chunked_mask_in;
@@ -442,6 +566,8 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         // each utterance's padded tail from corrupting its real frames:
         //   - attn_pad_mask_in [T_enc, 1, 1, n_batch]: additive (-INF on
         //     padded keys) so real queries never attend to padded keys.
+        //     The bounded-window graph has no [T, T] scores to add it to;
+        //     its per-utterance window mask masks the padded tail instead.
         //   - conv_pad_mask_in [T_enc, 1, n_batch, 1]: 0/1 valid-frame mask
         //     that zeroes padded frames after pw1+GLU and before the
         //     depthwise conv (same role as the buffered-streaming mask, but
@@ -449,10 +575,12 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         //     buffered path is mutually exclusive with offline batching.
         ggml_tensor * attn_pad_mask_in = nullptr;
         if (var_len_masks) {
-            attn_pad_mask_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T_enc, 1, 1, n_batch);
-            ggml_set_name(attn_pad_mask_in, "attn.pad_mask.in");
-            ggml_set_input(attn_pad_mask_in);
-            eb.attn_pad_mask_in = attn_pad_mask_in;
+            if (!windowed) {
+                attn_pad_mask_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T_enc, 1, 1, n_batch);
+                ggml_set_name(attn_pad_mask_in, "attn.pad_mask.in");
+                ggml_set_input(attn_pad_mask_in);
+                eb.attn_pad_mask_in = attn_pad_mask_in;
+            }
 
             conv_pad_mask_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T_enc, 1, n_batch, 1);
             ggml_set_name(conv_pad_mask_in, "conv.pad_mask.batch.in");
@@ -472,10 +600,13 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         transcribe::flash::apply_env_overrides(enc_use_flash, dec_use_flash);
         bparams.use_flash          = enc_use_flash;
         bparams.policy             = policy;
-        bparams.att_context_left   = hp.enc_att_context_left;
-        bparams.att_context_right  = hp.enc_att_context_right;
+        bparams.att_context_left   = band_covers_all ? -1 : hp.enc_att_context_left;
+        bparams.att_context_right  = band_covers_all ? -1 : hp.enc_att_context_right;
         bparams.att_context_style  = is_chunked ? conf::BlockParams::AttContextStyle::ChunkedLimited :
                                                   conf::BlockParams::AttContextStyle::Regular;
+        bparams.window_chunk       = win_chunk;
+        bparams.window_left        = win_left;
+        bparams.window_keys        = win_keys;
         bparams.attn_chunked_mask  = chunked_mask_in;
         bparams.attn_pad_mask      = attn_pad_mask_in;
         bparams.conv_context_left  = hp.enc_conv_context_left;
@@ -644,13 +775,15 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
                                            int                       drop_extra_pre_encoded,
                                            StreamingEncoderCacheIO & cache_io,
                                            ggml_type                 kv_type,
-                                           const char *              backend_name) {
+                                           const char *              backend_name,
+                                           bool                      spk_supervision) {
     conf::ConvPolicy policy{};
-    policy.direct_pw               = conf::detect_direct_pw(backend_name);
-    policy.direct_dw_in_block      = detect_direct_dw_in_block(backend_name);
-    policy.direct_dw_in_pre_encode = detect_direct_dw_in_pre_encode(backend_name);
+    policy.direct_pw                  = conf::detect_direct_pw(backend_name);
+    policy.direct_conv0_in_pre_encode = true;
+    policy.direct_dw_in_block         = detect_direct_dw_in_block(backend_name);
+    policy.direct_dw_in_pre_encode    = detect_direct_dw_in_pre_encode(backend_name);
     // Causal pre-encode is the cache-aware streaming convention only.
-    policy.causal_pre_encode       = (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited);
+    policy.causal_pre_encode          = (hp.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimited);
 
     EncoderBuild eb{};
 
@@ -722,8 +855,24 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
     }
 
     // Apply the same optional layer-0 injection to each streaming chunk.
+    // With spk_supervision (multitalker streaming pass), the per-chunk
+    // speaker/background masks become graph inputs the driver fills from
+    // the diarizer predictions for this chunk's frames.
     if (hp.has_spk_kernel) {
-        x = apply_spk_kernel_injection(ctx, x, w, hp);
+        ggml_tensor * spk_mask = nullptr;
+        ggml_tensor * bg_mask  = nullptr;
+        if (spk_supervision) {
+            const int64_t T_inj = x->ne[1];
+            spk_mask            = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T_inj);
+            ggml_set_name(spk_mask, "stream.spk_mask.in");
+            ggml_set_input(spk_mask);
+            bg_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T_inj);
+            ggml_set_name(bg_mask, "stream.bg_mask.in");
+            ggml_set_input(bg_mask);
+            eb.spk_mask_in = spk_mask;
+            eb.bg_mask_in  = bg_mask;
+        }
+        x = apply_spk_kernel_injection(ctx, x, w, hp, spk_mask, bg_mask);
     }
 
     const int64_t T_q_new = x->ne[1];
@@ -906,6 +1055,79 @@ EncoderBuild build_encoder_graph_streaming(ggml_context *            ctx,
         ggml_build_forward_expand(eb.graph, eb.dumps.final_out);
     }
     return eb;
+}
+
+VadBuild build_vad_graph(ggml_context *          ctx,
+                         const ParakeetWeights & w,
+                         const ParakeetHParams & hp,
+                         int                     n_mel_frames,
+                         const char *            backend_name) {
+    VadBuild vb{};
+    if (ctx == nullptr || n_mel_frames <= 0 || !hp.has_vad_head || w.vad.proj_w == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet vad: invalid arg (no vad head or empty mel)");
+        return vb;
+    }
+    // Same subsampler policy as build_encoder_graph on this model, so the
+    // head sees exactly the pre_encode output the encoder would.
+    conf::ConvPolicy policy{};
+    policy.direct_pw                    = conf::detect_direct_pw(backend_name);
+    policy.direct_conv0_in_pre_encode   = true;
+    policy.direct_dw_in_block           = detect_direct_dw_in_block(backend_name);
+    policy.direct_dw_in_pre_encode      = detect_direct_dw_in_pre_encode(backend_name);
+    policy.causal_pre_encode            = false;
+    policy.pre_encode_mask_after_stride = hp.kestrel_length_masking && !hp.mask_after_pointwise;
+    policy.pre_encode_f32_pointwise     = hp.kestrel_length_masking;
+
+    vb.mel_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_mel_frames, hp.fe_num_mels, 1, 1);
+    ggml_set_name(vb.mel_in, "vad.mel.in");
+    ggml_set_input(vb.mel_in);
+
+    conf::PreEncodeValidMasks pe_masks;
+    ggml_tensor *             x =
+        conf::build_pre_encode(ctx, to_view(w.pre_encode), vb.mel_in, policy, /*name_prefix=*/"vad.pre_encode",
+                               /*error_tag=*/"parakeet vad", hp.kestrel_length_masking ? &pe_masks : nullptr);
+    if (x == nullptr) {
+        return vb;
+    }
+    vb.pe_mask_s1_in   = pe_masks.mask_s1;
+    vb.pe_mask_s2_in   = pe_masks.mask_s2;
+    vb.pe_mask_s3_in   = pe_masks.mask_s3;
+    vb.pe_extent_s2_in = pe_masks.mask_s2_extent;
+    vb.pe_extent_s3_in = pe_masks.mask_s3_extent;
+    vb.pre_encode_out  = x;  // [d_model, T]
+
+    const int64_t d_model = x->ne[0];
+    const int64_t H       = hp.vad_hidden;
+    const int     K       = hp.vad_context_kernel;
+
+    // proj: Conv1d(d_model -> H, k=1) == mul_mat over channels. [1, d, H] -> [d, H].
+    ggml_tensor * h = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, w.vad.proj_w, d_model, H), x);  // [H, T]
+    h               = ggml_add(ctx, h, w.vad.proj_b);
+    h               = ggml_silu(ctx, h);
+    vb.proj_out     = conf::named(h, "vad.proj");
+
+    // conv_1d_f32 takes [T, IC] data and returns [T, OC].
+    ggml_tensor * t = ggml_cont(ctx, ggml_transpose(ctx, h));                                     // [T, H]
+    t = conf::conv_1d_f32(ctx, w.vad.ctx_w, t, /*stride=*/1, /*padding=*/K / 2, /*dilation=*/1);  // [T, H]
+    t = ggml_add(ctx, t, ggml_reshape_2d(ctx, w.vad.ctx_b, 1, H));
+    t = ggml_silu(ctx, t);
+    ggml_tensor * c = ggml_cont(ctx, ggml_transpose(ctx, t));  // [H, T]
+    vb.ctx_out      = conf::named(c, "vad.ctx");
+
+    ggml_tensor * o = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, w.vad.out_w, H, 1), c);  // [1, T]
+    o               = ggml_add(ctx, o, w.vad.out_b);
+    vb.prob         = conf::named(ggml_sigmoid(ctx, o), "vad.prob");
+
+    vb.graph = ggml_new_graph_custom(ctx, /*size=*/1024, /*grads=*/false);
+    if (vb.graph == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet vad: ggml_new_graph_custom failed");
+        return vb;
+    }
+    ggml_build_forward_expand(vb.graph, vb.prob);
+    for (ggml_tensor * keep : { vb.pre_encode_out, vb.proj_out, vb.ctx_out }) {
+        transcribe::debug::mark_tensor_for_dump(keep);
+    }
+    return vb;
 }
 
 }  // namespace transcribe::parakeet

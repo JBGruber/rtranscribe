@@ -2,8 +2,9 @@
 //
 // Conventions used throughout:
 //
-//  * Handles (transcribe_model / transcribe_session) are Rcpp::XPtr with an
-//    explicit finalizer; the default `delete` is never used on them.
+//  * Handles (transcribe_model / transcribe_session) are tagged external
+//    pointers with the library's own free function as finalizer; `delete` is
+//    never used on them.
 //  * Every `const char *` the library hands back is BORROWED and dies on the
 //    next mutating call, so it is copied at the boundary with
 //    Rf_mkCharLenCE(..., CE_UTF8) before it can be invalidated.
@@ -66,7 +67,8 @@ static Rcpp::CharacterVector mk_utf8_str(const char * s) {
 static transcribe_task task_from_string(const std::string & s) {
     if (s == "transcribe") return TRANSCRIBE_TASK_TRANSCRIBE;
     if (s == "translate")  return TRANSCRIBE_TASK_TRANSLATE;
-    Rcpp::stop("unknown task '%s' (expected \"transcribe\" or \"translate\")", s.c_str());
+    if (s == "instruct")   return TRANSCRIBE_TASK_INSTRUCT;
+    Rcpp::stop("unknown task '%s' (expected \"transcribe\", \"translate\" or \"instruct\")", s.c_str());
 }
 
 static transcribe_timestamp_kind timestamps_from_string(const std::string & s) {
@@ -97,6 +99,13 @@ static int tristate_from_string(const std::string & s, const char * what) {
     Rcpp::stop("unknown %s value '%s' (expected \"default\", \"off\" or \"on\")", what, s.c_str());
 }
 
+static enum transcribe_transcript_style transcript_style_from_string(const std::string & s) {
+    if (s == "default")  return TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT;
+    if (s == "verbatim") return TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
+    if (s == "clean")    return TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+    Rcpp::stop("unknown transcript_style '%s' (expected \"default\", \"verbatim\" or \"clean\")", s.c_str());
+}
+
 static transcribe_kv_type kv_type_from_string(const std::string & s) {
     if (s == "auto") return TRANSCRIBE_KV_TYPE_AUTO;
     if (s == "f32")  return TRANSCRIBE_KV_TYPE_F32;
@@ -111,6 +120,7 @@ static transcribe_backend_request backend_from_string(const std::string & s) {
     if (s == "metal")     return TRANSCRIBE_BACKEND_METAL;
     if (s == "vulkan")    return TRANSCRIBE_BACKEND_VULKAN;
     if (s == "cuda")      return TRANSCRIBE_BACKEND_CUDA;
+    if (s == "rocm")      return TRANSCRIBE_BACKEND_ROCM;
     Rcpp::stop("unknown backend '%s'", s.c_str());
 }
 
@@ -122,6 +132,11 @@ static transcribe_feature feature_from_string(const std::string & s) {
     if (s == "pnc")                  return TRANSCRIBE_FEATURE_PNC;
     if (s == "itn")                  return TRANSCRIBE_FEATURE_ITN;
     if (s == "diarization")          return TRANSCRIBE_FEATURE_DIARIZATION;
+    if (s == "vocabulary")           return TRANSCRIBE_FEATURE_VOCABULARY;
+    if (s == "context_prompt")       return TRANSCRIBE_FEATURE_CONTEXT_PROMPT;
+    if (s == "instruct")             return TRANSCRIBE_FEATURE_INSTRUCT;
+    if (s == "transcript_prefix")    return TRANSCRIBE_FEATURE_TRANSCRIPT_PREFIX;
+    if (s == "transcript_style")     return TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE;
     Rcpp::stop("unknown feature '%s'", s.c_str());
 }
 
@@ -551,10 +566,13 @@ static void build_ext(const List & opts, ExtHolder & h) {
 
 // Holds the run params plus the storage its char* fields point into.
 struct RunParamsHolder {
-    transcribe_run_params p;
-    std::string           language;
-    std::string           target_language;
-    ExtHolder             ext;
+    transcribe_run_params     p;
+    std::string               language;
+    std::string               target_language;
+    std::string               prompt;
+    std::vector<std::string>  vocabulary;
+    std::vector<const char *> vocabulary_ptrs;
+    ExtHolder                 ext;
 };
 
 static void build_run_params(const List & opts, RunParamsHolder & h) {
@@ -587,6 +605,24 @@ static void build_run_params(const List & opts, RunParamsHolder & h) {
     h.p.keep_special_tags = opt_bool(opts, "keep_special_tags", h.p.keep_special_tags);
     h.p.spec_k_drafts     = (int32_t) opt_num(opts, "spec_k_drafts", h.p.spec_k_drafts);
 
+    if (opts.containsElementNamed("transcript_style") && !Rf_isNull(opts["transcript_style"])) {
+        h.p.transcript_style = transcript_style_from_string(Rcpp::as<std::string>(opts["transcript_style"]));
+    }
+    if (opts.containsElementNamed("prompt") && !Rf_isNull(opts["prompt"])) {
+        h.prompt   = Rcpp::as<std::string>(opts["prompt"]);
+        h.p.prompt = h.prompt.c_str();
+    }
+    // The pointer array is built only after every string is in place, so no
+    // later push_back can move a string out from under it.
+    if (opts.containsElementNamed("vocabulary") && !Rf_isNull(opts["vocabulary"])) {
+        h.vocabulary = Rcpp::as<std::vector<std::string>>(opts["vocabulary"]);
+        for (const std::string & v : h.vocabulary) h.vocabulary_ptrs.push_back(v.c_str());
+        if (!h.vocabulary_ptrs.empty()) {
+            h.p.vocabulary   = h.vocabulary_ptrs.data();
+            h.p.n_vocabulary = (int32_t) h.vocabulary_ptrs.size();
+        }
+    }
+
     if (opts.containsElementNamed("family") && !Rf_isNull(opts["family"])) {
         build_ext(List(opts["family"]), h.ext);
         h.p.family = h.ext.ptr;
@@ -614,12 +650,14 @@ bool cpp_backend_available(std::string kind) {
     return transcribe_backend_available(backend_from_string(kind));
 }
 
-static List device_to_list(const transcribe_backend_device & d) {
+static List device_to_list(const transcribe_device_info & d) {
+    // mk_utf8() maps NULL to NA, which is what device_id and device_uuid are
+    // when the backend does not report one.
     return List::create(_["name"]         = mk_utf8_str(d.name),
                         _["description"]  = mk_utf8_str(d.description),
                         _["kind"]         = mk_utf8_str(d.kind),
-                        _["device_id"]    = d.device_id == NULL ? CharacterVector::create(NA_STRING)
-                                                                : mk_utf8_str(d.device_id),
+                        _["device_id"]    = mk_utf8_str(d.device_id),
+                        _["device_uuid"]  = mk_utf8_str(d.device_uuid),
                         _["device_type"]  = std::string(device_type_to_string(d.device_type)),
                         _["memory_total"] = (double) d.memory_total,
                         _["memory_free"]  = (double) d.memory_free);
@@ -627,15 +665,32 @@ static List device_to_list(const transcribe_backend_device & d) {
 
 // [[Rcpp::export]]
 List cpp_devices() {
-    int n = transcribe_backend_device_count();
+    int n = transcribe_device_count();
     List out(n);
     for (int i = 0; i < n; ++i) {
-        transcribe_backend_device d;
-        transcribe_backend_device_init(&d);
-        stop_if_error(transcribe_get_backend_device(i, &d), "transcribe_get_backend_device");
+        transcribe_device_t dev = transcribe_device_get(i);
+        if (dev == NULL) Rcpp::stop("device %d disappeared from the registry", i);
+        transcribe_device_info d;
+        transcribe_device_info_init(&d);
+        stop_if_error(transcribe_device_get_info(dev, &d), "transcribe_device_get_info");
         out[i] = device_to_list(d);
     }
     return out;
+}
+
+// The R API's device selector: 0 is automatic selection, n > 0 is row n of
+// transcribe_devices(), i.e. registry index n - 1. NULL is the library's
+// automatic-selection sentinel too, so an out-of-range row must be an error
+// here rather than a NULL handed on, which would silently mean "automatic".
+static transcribe_device_t device_from_row(int row) {
+    if (row == 0) return NULL;
+    int n = transcribe_device_count();
+    if (row < 0 || row > n) {
+        Rcpp::stop("gpu_device = %d is out of range: %d device%s registered", row, n, n == 1 ? " is" : "s are");
+    }
+    transcribe_device_t dev = transcribe_device_get(row - 1);
+    if (dev == NULL) Rcpp::stop("no device at row %d of transcribe_devices()", row);
+    return dev;
 }
 
 // ---------------------------------------------------------------------------
@@ -646,8 +701,8 @@ List cpp_devices() {
 SEXP cpp_model_load(std::string path, std::string backend, int gpu_device) {
     transcribe_model_load_params lp;
     transcribe_model_load_params_init(&lp);
-    lp.backend    = backend_from_string(backend);
-    lp.gpu_device = gpu_device;
+    lp.backend = backend_from_string(backend);
+    lp.device  = device_from_row(gpu_device);
 
     transcribe_model * m = NULL;
     stop_if_error(transcribe_model_load_file(path.c_str(), &lp, &m), "loading model");
@@ -705,10 +760,11 @@ SEXP cpp_model_meta(SEXP model, std::string key) {
 
 // [[Rcpp::export]]
 SEXP cpp_model_device(SEXP model) {
-    transcribe_backend_device d;
-    transcribe_backend_device_init(&d);
-    transcribe_status st = transcribe_model_get_device(get_model(model), &d);
-    if (st != TRANSCRIBE_OK) return R_NilValue;
+    transcribe_device_t dev = transcribe_model_device(get_model(model));
+    if (dev == NULL) return R_NilValue;
+    transcribe_device_info d;
+    transcribe_device_info_init(&d);
+    if (transcribe_device_get_info(dev, &d) != TRANSCRIBE_OK) return R_NilValue;
     return device_to_list(d);
 }
 
@@ -773,8 +829,8 @@ SEXP cpp_session_init(SEXP model, int n_threads, std::string kv_type, int n_ctx)
 SEXP cpp_open(std::string path, std::string backend, int gpu_device, int n_threads, std::string kv_type, int n_ctx) {
     transcribe_model_load_params lp;
     transcribe_model_load_params_init(&lp);
-    lp.backend    = backend_from_string(backend);
-    lp.gpu_device = gpu_device;
+    lp.backend = backend_from_string(backend);
+    lp.device  = device_from_row(gpu_device);
 
     transcribe_session_params sp;
     transcribe_session_params_init(&sp);
@@ -970,9 +1026,12 @@ static List marshal_result(const ResultReader & r, transcribe_status status) {
 // ---------------------------------------------------------------------------
 
 // Statuses that leave a readable partial transcript on the session rather than
-// meaning "nothing happened".
+// meaning "nothing happened". OUTPUT_REPETITION is a decode that started
+// looping and was cut off: the loop is dropped and what came before it is kept,
+// so turning it into an R error would throw away a usable partial transcript.
 static bool is_partial_status(transcribe_status st) {
-    return st == TRANSCRIBE_ERR_ABORTED || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED;
+    return st == TRANSCRIBE_ERR_ABORTED || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED ||
+           st == TRANSCRIBE_ERR_OUTPUT_REPETITION;
 }
 
 // [[Rcpp::export]]
@@ -1031,7 +1090,7 @@ List cpp_run_batch(SEXP session, List pcms, List opts, bool interruptible, SEXP 
         st = transcribe_run_batch(s, ptrs.data(), lens.data(), n, &h.p);
     }
     rethrow_if_interrupted(st);
-    if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_ABORTED) stop_if_error(st, "batch transcription");
+    if (st != TRANSCRIBE_OK && !is_partial_status(st)) stop_if_error(st, "batch transcription");
 
     int  n_res = transcribe_batch_n_results(s);
     List out(n_res);

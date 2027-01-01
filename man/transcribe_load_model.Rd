@@ -12,7 +12,7 @@ transcribe_load_model(path, backend = "auto", gpu_device = 0L)
 with \code{\link[=transcribe_download_model]{transcribe_download_model()}}, after asking for confirmation.}
 
 \item{backend}{Compute backend to request: \code{"auto"} (default), \code{"cpu"},
-\code{"cpu_accel"}, \code{"metal"}, \code{"vulkan"} or \code{"cuda"}. \code{"auto"} uses the first
+\code{"cpu_accel"}, \code{"metal"}, \code{"vulkan"}, \code{"cuda"} or \code{"rocm"}. \code{"auto"} uses the first
 GPU device that initialises and falls back to the CPU; naming a GPU
 backend is an assertion and errors if it is unavailable. The default build
 is CPU-only — a GPU backend has to be compiled in at install time with
@@ -20,9 +20,10 @@ is CPU-only — a GPU backend has to be compiled in at install time with
 (see the README), and needs a working driver at run time —
 \code{\link[=transcribe_backend_available]{transcribe_backend_available()}} checks both.}
 
-\item{gpu_device}{Multi-GPU selector. \code{0} (default) means "first device of
-the chosen kind"; a positive value selects the device at that index in
-\code{\link[=transcribe_devices]{transcribe_devices()}}.}
+\item{gpu_device}{Device selector. \code{0} (default) chooses automatically: the
+first device of the chosen kind, discrete GPUs before integrated ones. A
+positive value selects that row of \code{\link[=transcribe_devices]{transcribe_devices()}} exactly, and it
+must match \code{backend} unless \code{backend = "auto"}.}
 }
 \value{
 A \code{transcribe_model} object.

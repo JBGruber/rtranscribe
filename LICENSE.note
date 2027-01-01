@@ -29,6 +29,12 @@ miniz            MIT       (c) 2013-2014 RAD Game Tools     inst/licenses/
                            and Valve Software;              miniz-LICENSE
                            (c) 2010-2014 Rich Geldreich
                            and Tenacious Software LLC
+
+Silero VAD       MIT       (c) 2020-present Silero Team     inst/licenses/
+(speech-segment                                             silero_vad-LICENSE
+ post-processing
+ translated into
+ src/transcribe-vad.cpp)
 -------------------------------------------------------------------------
 
 Note on miniz: the amalgamated miniz.c / miniz.h files carry a header comment
@@ -38,10 +44,11 @@ src/transcribe-cpp/src/third_party/miniz/LICENSE (reproduced in
 inst/licenses/miniz-LICENSE), which is also what upstream's
 THIRD-PARTY-LICENSES.md identifies as controlling.
 
-Pruned components: the upstream ggml tree ships GPU backends (ggml-cuda,
-ggml-vulkan, ggml-sycl, ggml-metal, ggml-openvino and others), some of which
-contain Apache-2.0 licensed files. None of them are vendored into this
-package and none are compiled -- tools/vendor.sh keeps only the CPU backend.
+Pruned components: the upstream ggml tree ships more backends than this
+package uses. tools/vendor.sh keeps ggml-cpu (always compiled) and the MIT
+ggml-vulkan, ggml-cuda and ggml-metal sources (compiled only when opted in at
+install time), and deletes every other backend, including ggml-sycl and
+ggml-openvino, which hold the only Apache-2.0 files upstream, and ggml-hip.
 
 The exact upstream revision that was vendored is recorded in
 src/transcribe-cpp/VENDOR.
