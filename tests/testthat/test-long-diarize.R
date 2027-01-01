@@ -1,6 +1,6 @@
-# Long-form diarization: a recording of most of an hour, in one run. See
-# long_diarize_inputs() in helper-rtranscribe.R for the environment variables
-# that enable it.
+# Long-form diarization: a recording of most of an hour, in one run and in
+# chunks with transcribe_long(). See long_diarize_inputs() in
+# helper-rtranscribe.R for the environment variables that enable it.
 #
 # Expect it to be slow, or to fail, in one pass. Measured with MOSS on a
 # 60-minute meeting (plan.md): on CPU, 3.6 h at transcribe.cpp v0.6.0, and no
@@ -45,6 +45,64 @@ test_that("a long multi-speaker recording is transcribed to the end", {
   expect_false(res$truncated)
   expect_false(res$aborted)
   expect_long_transcript(rep)
+})
+
+test_that("a long multi-speaker recording is transcribed to the end in chunks", {
+  inp <- long_diarize_inputs()
+
+  pcm <- transcribe_read_audio(inp$audio)
+  duration <- length(pcm) / 16000
+  skip_if(duration < 45 * 60, "recording is shorter than 45 minutes")
+
+  diarizer <- diarizer_path()
+  m <- transcribe_load_model(inp$model, backend = inp$backend)
+  diarizes <- transcribe_supports(m, "diarization")
+  skip_if(!diarizes && !nzchar(diarizer), "model cannot diarize, and no diarizer")
+  s <- transcribe_session(m, n_threads = inp$threads)
+
+  run <- function() {
+    transcribe_long(
+      pcm,
+      s,
+      diarizer = if (nzchar(diarizer)) diarizer,
+      diarize = diarizes,
+      n_threads = inp$threads,
+      progress = FALSE
+    )
+  }
+  t0 <- proc.time()[["elapsed"]]
+  if (nzchar(diarizer)) {
+    res <- run()
+  } else {
+    # Without a diarizer, ids are linked through the overlaps, with a warning.
+    expect_warning(res <- run(), "linked across")
+  }
+  elapsed <- proc.time()[["elapsed"]] - t0
+
+  rep <- long_transcript_report(res$segments, duration)
+  rep$elapsed <- elapsed
+  rep$status <- res$status
+  rep$status_message <- res$status_message
+  rep$chunks <- res$chunks
+  if (nzchar(inp$keep)) {
+    keep <- sub("(\\.rds)?$", "-chunked.rds", inp$keep)
+    saveRDS(list(result = res, report = rep), keep)
+  }
+
+  expect_gt(nrow(res$chunks), 1L)
+  expect_equal(res$status, 0L, label = paste("status:", res$status_message))
+  expect_false(res$truncated)
+  expect_false(res$aborted)
+  expect_long_transcript(rep)
+
+  # Speaker consistency across chunks. Linking through the overlaps
+  # over-splits (24 ids for 8 people, measured), a whole-recording diarizer
+  # should not.
+  if (nzchar(diarizer)) {
+    max_ids <- if (is.null(inp$speakers)) 10L else inp$speakers + 2L
+    expect_lte(rep$n_speakers, max_ids, label = "speaker ids")
+    expect_false(anyNA(res$segments$speaker_id))
+  }
 })
 
 test_that("the long-transcript report catches a transcript that stops early", {

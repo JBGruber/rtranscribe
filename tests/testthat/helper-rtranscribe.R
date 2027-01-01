@@ -71,7 +71,16 @@ skip_without_stream_model <- function() {
 #                                   hour of audio take a long time)
 #   RTRANSCRIBE_TEST_LONG_KEEP      optional .rds path to keep the result, as
 #                                   a run takes long enough to be worth
-#                                   inspecting after a failure
+#                                   inspecting after a failure (the chunked
+#                                   test writes to the same name with
+#                                   "-chunked" added)
+#   RTRANSCRIBE_TEST_LONG_SPEAKERS  optional, how many people speak in the
+#                                   recording; the chunked test with a
+#                                   diarizer allows two ids more (default:
+#                                   at most 10 ids)
+#
+# The chunked test also uses RTRANSCRIBE_TEST_DIARIZER (see diarizer_path())
+# when it is set, for speaker ids that hold across chunks.
 long_diarize_inputs <- function() {
   model <- path.expand(Sys.getenv("RTRANSCRIBE_TEST_DIARIZE_MODEL", ""))
   audio <- path.expand(Sys.getenv("RTRANSCRIBE_TEST_LONG_AUDIO", ""))
@@ -91,7 +100,10 @@ long_diarize_inputs <- function() {
     threads = if (nzchar(Sys.getenv("RTRANSCRIBE_TEST_THREADS"))) {
       as.integer(Sys.getenv("RTRANSCRIBE_TEST_THREADS"))
     },
-    keep = Sys.getenv("RTRANSCRIBE_TEST_LONG_KEEP", "")
+    keep = Sys.getenv("RTRANSCRIBE_TEST_LONG_KEEP", ""),
+    speakers = if (nzchar(Sys.getenv("RTRANSCRIBE_TEST_LONG_SPEAKERS"))) {
+      as.integer(Sys.getenv("RTRANSCRIBE_TEST_LONG_SPEAKERS"))
+    }
   )
 }
 
