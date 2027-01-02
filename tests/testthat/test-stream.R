@@ -28,7 +28,11 @@ test_that("a stream commits text incrementally and finalizes", {
   txt <- transcribe_stream_text(st)
   expect_gt(nchar(txt$committed), 0)
   expect_true(validUTF8(txt$committed))
-  expect_match(tolower(txt$committed), "country", fixed = TRUE)
+  # The wording is checked on `full`. Moonshine re-attends over the growing
+  # audio and can revise text that was already committed ("And so my" -> "And
+  # so, my"). `committed` is never rolled back, so from then on it stops
+  # growing, even at finalize (see transcribe_stream_text in transcribe.h).
+  expect_match(tolower(txt$full), "country", fixed = TRUE)
 
   # committed_text is append-only: every observation must be a prefix of the
   # final committed text.
