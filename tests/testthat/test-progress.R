@@ -42,8 +42,12 @@ test_that("progress defaults to off outside an interactive session", {
   expect_null(maybe_ticker(NULL, FALSE, 10))
 
   # ...and stays off inside knitr even when interactive.
-  withr::local_options(list(knitr.in.progress = TRUE))
-  expect_null(maybe_ticker(NULL, FALSE, 10))
+  # Set with base R and only around the call: while this option is TRUE, any
+  # withr cleanup calls knitr::knit_global(), and loading knitr at that point
+  # can fail with "cyclic namespace dependency detected".
+  old <- options(knitr.in.progress = TRUE)
+  ticker <- tryCatch(maybe_ticker(NULL, FALSE, 10), finally = options(old))
+  expect_null(ticker)
 })
 
 test_that("verbose alone ticks without drawing a spinner", {
