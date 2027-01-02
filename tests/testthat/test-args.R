@@ -31,6 +31,31 @@ test_that("invalid enum values are rejected with a helpful message", {
   expect_error(rtranscribe:::build_run_opts(pnc = "maybe"), "must be")
 })
 
+test_that("prompting options are validated before the native call", {
+  opts <- rtranscribe:::build_run_opts(vocabulary = c("GESIS", "NCDS"))
+  expect_equal(opts$vocabulary, c("GESIS", "NCDS"))
+  expect_null(rtranscribe:::build_run_opts(vocabulary = character())$vocabulary)
+  expect_equal(rtranscribe:::build_run_opts()$transcript_style, "default")
+  expect_equal(
+    rtranscribe:::build_run_opts(transcript_style = "clean")$transcript_style,
+    "clean"
+  )
+  expect_error(
+    rtranscribe:::build_run_opts(transcript_style = "tidy"),
+    "must be one of"
+  )
+  expect_error(rtranscribe:::build_run_opts(vocabulary = 1:3), "character vector")
+  expect_error(rtranscribe:::build_run_opts(vocabulary = c("a", NA)), "character vector")
+  expect_error(rtranscribe:::build_run_opts(prompt = c("a", "b")), "single string")
+
+  # An instruction is the whole point of the instruct task.
+  expect_error(rtranscribe:::build_run_opts(task = "instruct"), "needs an instruction")
+  expect_equal(
+    rtranscribe:::build_run_opts(task = "instruct", prompt = "Summarise.")$task,
+    "instruct"
+  )
+})
+
 test_that("family options must come from a helper", {
   expect_error(
     rtranscribe:::build_run_opts(family = list(kind = "whisper_run")),

@@ -12,7 +12,16 @@
 
 #include "transcribe.h"
 
+#include <cstdint>
+#include <vector>
+
 namespace transcribe::whisper {
+
+// Synthesize the generation-time suppression list omitted by the legacy
+// format. English-only and multilingual .bin files carry different tokenizers,
+// so their non-speech token ids differ. Special-token ids additionally shift
+// with the multilingual language count.
+std::vector<int32_t> synthesize_bin_suppress_tokens(bool is_multilingual, int n_vocab);
 
 // Load a legacy whisper.cpp `.bin` (single magic 0x67676d6c) and
 // produce a populated transcribe_model* compatible with the rest of
@@ -31,8 +40,9 @@ namespace transcribe::whisper {
 //   TRANSCRIBE_ERR_GGUF             - structural / tensor failure
 //   TRANSCRIBE_ERR_INVALID_ARG      - bad params
 //   TRANSCRIBE_ERR_BACKEND          - backend init failure
-transcribe_status load_from_bin(const char *                                path,
-                                const struct transcribe_model_load_params * params,
-                                struct transcribe_model **                  out_model);
+// Two phases, like Arch::load_header / load_weights.
+transcribe_status load_from_bin_header(const char * path, struct transcribe_model ** out_model);
+transcribe_status load_from_bin_weights(const struct transcribe_model_load_params * params,
+                                        struct transcribe_model *                   model);
 
 }  // namespace transcribe::whisper

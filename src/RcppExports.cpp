@@ -141,6 +141,17 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_model_roles
+CharacterVector cpp_model_roles(SEXP model);
+RcppExport SEXP _rtranscribe_cpp_model_roles(SEXP modelSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type model(modelSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_model_roles(model));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_model_meta
 SEXP cpp_model_meta(SEXP model, std::string key);
 RcppExport SEXP _rtranscribe_cpp_model_meta(SEXP modelSEXP, SEXP keySEXP) {
@@ -353,6 +364,44 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// cpp_diarize_info
+List cpp_diarize_info(SEXP model);
+RcppExport SEXP _rtranscribe_cpp_diarize_info(SEXP modelSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type model(modelSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_diarize_info(model));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_diarize_session_init
+SEXP cpp_diarize_session_init(SEXP model, int n_threads);
+RcppExport SEXP _rtranscribe_cpp_diarize_session_init(SEXP modelSEXP, SEXP n_threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type model(modelSEXP);
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_diarize_session_init(model, n_threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// cpp_diarize_run
+List cpp_diarize_run(SEXP session, NumericVector pcm, bool interruptible, SEXP tick, double tick_interval);
+RcppExport SEXP _rtranscribe_cpp_diarize_run(SEXP sessionSEXP, SEXP pcmSEXP, SEXP interruptibleSEXP, SEXP tickSEXP, SEXP tick_intervalSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type session(sessionSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type pcm(pcmSEXP);
+    Rcpp::traits::input_parameter< bool >::type interruptible(interruptibleSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type tick(tickSEXP);
+    Rcpp::traits::input_parameter< double >::type tick_interval(tick_intervalSEXP);
+    rcpp_result_gen = Rcpp::wrap(cpp_diarize_run(session, pcm, interruptible, tick, tick_interval));
+    return rcpp_result_gen;
+END_RCPP
+}
 // cpp_whisper_chunk_traces
 List cpp_whisper_chunk_traces(SEXP session);
 RcppExport SEXP _rtranscribe_cpp_whisper_chunk_traces(SEXP sessionSEXP) {
@@ -378,6 +427,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_rtranscribe_cpp_model_capabilities", (DL_FUNC) &_rtranscribe_cpp_model_capabilities, 1},
     {"_rtranscribe_cpp_model_supports", (DL_FUNC) &_rtranscribe_cpp_model_supports, 2},
     {"_rtranscribe_cpp_model_info", (DL_FUNC) &_rtranscribe_cpp_model_info, 1},
+    {"_rtranscribe_cpp_model_roles", (DL_FUNC) &_rtranscribe_cpp_model_roles, 1},
     {"_rtranscribe_cpp_model_meta", (DL_FUNC) &_rtranscribe_cpp_model_meta, 2},
     {"_rtranscribe_cpp_model_device", (DL_FUNC) &_rtranscribe_cpp_model_device, 1},
     {"_rtranscribe_cpp_model_accepts_ext_kind", (DL_FUNC) &_rtranscribe_cpp_model_accepts_ext_kind, 3},
@@ -395,6 +445,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"_rtranscribe_cpp_stream_text", (DL_FUNC) &_rtranscribe_cpp_stream_text, 1},
     {"_rtranscribe_cpp_stream_state", (DL_FUNC) &_rtranscribe_cpp_stream_state, 1},
     {"_rtranscribe_cpp_stream_snapshot", (DL_FUNC) &_rtranscribe_cpp_stream_snapshot, 1},
+    {"_rtranscribe_cpp_diarize_info", (DL_FUNC) &_rtranscribe_cpp_diarize_info, 1},
+    {"_rtranscribe_cpp_diarize_session_init", (DL_FUNC) &_rtranscribe_cpp_diarize_session_init, 2},
+    {"_rtranscribe_cpp_diarize_run", (DL_FUNC) &_rtranscribe_cpp_diarize_run, 5},
     {"_rtranscribe_cpp_whisper_chunk_traces", (DL_FUNC) &_rtranscribe_cpp_whisper_chunk_traces, 1},
     {NULL, NULL, 0}
 };

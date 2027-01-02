@@ -40,8 +40,11 @@ transcribe_stream_result(stream)
 \arguments{
 \item{session}{A \code{transcribe_session}.}
 
-\item{task}{\code{"transcribe"} (default) or \code{"translate"}. Translation requires
-a model whose capabilities declare support for it.}
+\item{task}{\code{"transcribe"} (default), \code{"translate"} or \code{"instruct"}.
+Translation requires a model whose capabilities declare support for it.
+\code{"instruct"} answers the instruction in \code{prompt} about the audio, and
+needs \code{transcribe_supports(model, "instruct")}; only \code{text} and
+\code{raw_text} are guaranteed in its result.}
 
 \item{language}{Source-language hint as a short code such as \code{"en"} or
 \code{"de"}. \code{NULL} (default) autodetects when the model supports it.}

@@ -124,6 +124,7 @@ option(TRANSCRIBE_ENABLE_VALIDATION_HOOKS
 option(TRANSCRIBE_METAL          "Enable Metal backend"     ${TRANSCRIBE_IS_APPLE_SILICON})
 option(TRANSCRIBE_VULKAN         "Enable Vulkan backend"    OFF)  # post-v1
 option(TRANSCRIBE_CUDA           "Enable CUDA backend"      OFF)  # opt-in; Linux + nvcc
+option(TRANSCRIBE_HIP            "Enable HIP/ROCm backend"  OFF)  # opt-in; Linux + ROCm 6.1+
 option(TRANSCRIBE_SANITIZE       "Enable ASan + UBSan"      OFF)
 option(TRANSCRIBE_LTO            "Enable LTO in Release"    OFF)
 
@@ -139,12 +140,12 @@ option(TRANSCRIBE_LTO            "Enable LTO in Release"    OFF)
 # everywhere (see the OpenMP CENTRAL POLICY below — OpenMP's process-global pool
 # is a teardown/coexistence liability for an embeddable library, and the native
 # pool is now correct on MSVC and under oversubscription). Opt in with
-# -DTRANSCRIBE_USE_OPENMP=ON. TRANSCRIBE_USE_SYSTEM_BLAS stays ON for the
-# Accelerate/system-BLAS host decoder; official provider wheels pass it OFF so no
-# OpenBLAS/MKL runtime is vendored where it can collide with PyTorch/NumPy.
+# -DTRANSCRIBE_USE_OPENMP=ON. TRANSCRIBE_USE_SYSTEM_BLAS defaults OFF (Apple
+# always uses Accelerate): no significant speedup measured on Linux x86_64
+# (2026-11-25), so it is not worth the runtime dependency.
 option(TRANSCRIBE_BUILD_SHARED    "Build libtranscribe + ggml as shared libraries"  OFF)
 option(TRANSCRIBE_USE_OPENMP      "Use OpenMP for ggml's CPU threadpool"             OFF)
-option(TRANSCRIBE_USE_SYSTEM_BLAS "Link non-Apple system BLAS for the host decoder"  ON)
+option(TRANSCRIBE_USE_SYSTEM_BLAS "Link non-Apple system BLAS for the host decoder"  OFF)
 
 # Dynamic ggml backends: each backend (CPU, Vulkan, CUDA, ...) becomes a
 # separate loadable module living NEXT TO libtranscribe instead of being
@@ -277,7 +278,20 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(GGML_METAL    ${TRANSCRIBE_METAL}  CACHE BOOL "" FORCE)
 set(GGML_VULKAN   ${TRANSCRIBE_VULKAN} CACHE BOOL "" FORCE)
 set(GGML_CUDA     ${TRANSCRIBE_CUDA}   CACHE BOOL "" FORCE)
+set(GGML_HIP      ${TRANSCRIBE_HIP}    CACHE BOOL "" FORCE)
 set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+
+# HIP needs position-independent code even in the default static posture.
+# hipcc does not pick up the distro toolchain's default-PIE codegen the way the
+# system g++ does: its objects keep absolute relocations (R_X86_64_32 against
+# .rodata), and ggml only sets POSITION_INDEPENDENT_CODE when BUILD_SHARED_LIBS
+# is on. Linking that static archive into the PIE executables every default-PIE
+# distro produces then fails at link time. Set the directory-scope default
+# before add_subdirectory(ggml) so every target — ours and ggml's — is PIC.
+if(TRANSCRIBE_HIP)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # tinyBLAS (Justine Tunney's llamafile_sgemm CPU kernels): ~29% faster encoder on
 # CPU (q8_0 GEMM), numerically WER-equivalent. On by default; CPU-backend only.
 set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
@@ -297,6 +311,15 @@ if(TRANSCRIBE_X86_CONSERVATIVE)
             set(${_simd_flag} OFF CACHE BOOL "")
         endif()
     endforeach()
+endif()
+
+# Apple Silicon defaults GGML_NATIVE to OFF, the posture of the macOS wheel,
+# the XCFramework and the Rust crate. Native tuning on an M2 or newer turns on
+# i8mm, and ggml compiles tinyBLAS out under __ARM_FEATURE_MATMUL_INT8, so a
+# native build runs F32 / F16 / Q8_0 CPU inference 1.2-2.1x slower (#194).
+# A default, not a clamp: -DGGML_NATIVE=ON still wins.
+if(TRANSCRIBE_IS_APPLE_SILICON AND NOT DEFINED CACHE{GGML_NATIVE})
+    set(GGML_NATIVE OFF CACHE BOOL "")
 endif()
 
 # OpenMP — CENTRAL POLICY.
@@ -394,6 +417,18 @@ if(MSVC)
     if(NOT CMAKE_CXX_FLAGS MATCHES "/EHs")
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHs")
     endif()
+endif()
+
+# Windows: MSVC STL 17.10 made std::mutex's constructor constexpr, and binaries
+# built that way fault in _Mtx_lock when the loaded msvcp140.dll is older than
+# 14.40 (e.g. the 2021 14.29 redist), crashing on the first ggml_init (#210).
+# The STL's documented escape hatch restores the _Mtx_init_in_situ constructor
+# that old and new runtimes both handle. Global, not per-target: std::mutex is
+# constructed in ggml-base, ggml-cpu, ggml-vulkan, ggml-cuda and src/. Applies
+# to clang/clang-cl too, since they build against the same MSVC STL headers.
+# Same fix as whisper.cpp (there scoped to ggml-base only).
+if(WIN32)
+    add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 endif()
 
 # Windows MAX_PATH: relocate ExternalProjects (vulkan-shaders-gen) to a flat

@@ -10,6 +10,9 @@ build_run_opts <- function(
   pnc = NULL,
   itn = NULL,
   diarize = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL
@@ -20,8 +23,26 @@ build_run_opts <- function(
       "i" = "See {.fn whisper_options}, {.fn parakeet_stream_options}, {.fn moonshine_streaming_options}."
     ))
   }
+  task <- match_opt(task, c("transcribe", "translate", "instruct"))
+  if (
+    !is.null(vocabulary) &&
+      (!is.character(vocabulary) || anyNA(vocabulary) || !all(nzchar(vocabulary)))
+  ) {
+    cli::cli_abort(
+      "{.arg vocabulary} must be a character vector of non-empty terms, not {.obj_type_friendly {vocabulary}}."
+    )
+  }
+  if (!is.null(prompt) && (!is.character(prompt) || length(prompt) != 1L || is.na(prompt))) {
+    cli::cli_abort("{.arg prompt} must be a single string, not {.obj_type_friendly {prompt}}.")
+  }
+  if (identical(task, "instruct") && (is.null(prompt) || !nzchar(prompt))) {
+    cli::cli_abort(c(
+      "{.code task = \"instruct\"} needs an instruction in {.arg prompt}.",
+      "i" = "For example {.code prompt = \"Summarise the recording.\"}."
+    ))
+  }
   list(
-    task = match_opt(task, c("transcribe", "translate")),
+    task = task,
     language = language,
     target_language = target_language,
     timestamps = match_opt(
@@ -31,6 +52,13 @@ build_run_opts <- function(
     pnc = as_tristate(pnc, "pnc"),
     itn = as_tristate(itn, "itn"),
     diarize = as_tristate(diarize, "diarize"),
+    vocabulary = if (length(vocabulary)) vocabulary,
+    prompt = prompt,
+    transcript_style = match_opt(
+      transcript_style %||% "default",
+      c("default", "verbatim", "clean"),
+      "transcript_style"
+    ),
     keep_special_tags = isTRUE(keep_special_tags),
     spec_k_drafts = check_scalar_int(spec_k_drafts) %||% -1L,
     family = family
@@ -47,8 +75,11 @@ build_run_opts <- function(
 #' @param audio A numeric vector of 16 kHz mono PCM samples in `[-1, 1]`, or a
 #'   path to an audio file (decoded with [transcribe_read_audio()], which needs
 #'   the `av` package).
-#' @param task `"transcribe"` (default) or `"translate"`. Translation requires
-#'   a model whose capabilities declare support for it.
+#' @param task `"transcribe"` (default), `"translate"` or `"instruct"`.
+#'   Translation requires a model whose capabilities declare support for it.
+#'   `"instruct"` answers the instruction in `prompt` about the audio, and
+#'   needs `transcribe_supports(model, "instruct")`; only `text` and
+#'   `raw_text` are guaranteed in its result.
 #' @param language Source-language hint as a short code such as `"en"` or
 #'   `"de"`. `NULL` (default) autodetects when the model supports it.
 #' @param target_language Target language for `task = "translate"`.
@@ -61,6 +92,16 @@ build_run_opts <- function(
 #'   `transcribe_supports(model, "diarization")` is `TRUE`.
 #' @param pnc,itn Punctuation/capitalisation and inverse text normalisation
 #'   toggles. `TRUE`/`FALSE`, or `NULL` (default) for the family default.
+#' @param vocabulary A character vector of custom terms (names, jargon) to
+#'   bias recognition towards, most important first. Ignored with a warning
+#'   unless `transcribe_supports(model, "vocabulary")`.
+#' @param prompt Context text that conditions the transcript, for models where
+#'   `transcribe_supports(model, "context_prompt")`; under
+#'   `task = "instruct"`, the instruction itself.
+#' @param transcript_style `"verbatim"` keeps fillers, repetitions and false
+#'   starts; `"clean"` removes them. `NULL` (default) is the model's own
+#'   default. Only models where `transcribe_supports(model,
+#'   "transcript_style")` act on it.
 #' @param keep_special_tags Keep special vocabulary tags such as `<|...|>` in
 #'   the returned text. Defaults to `FALSE`; the unprocessed decode is always
 #'   available as `result$raw_text`.
@@ -114,6 +155,25 @@ build_run_opts <- function(
 #' noticed during that stretch either. Once the line moves, the elapsed time
 #' counts from the start of the call, silent stretch included.
 #'
+#' # Long recordings
+#'
+#' One run over a long recording can run out of memory, take hours, or stop
+#' before the end. [transcribe_long()] transcribes in chunks instead. To point
+#' at it when it would help:
+#'
+#' * Before a run over more than 20 minutes of audio with a model that has a
+#'   hard length limit (a finite `effective_max_audio` in
+#'   [transcribe_session_limits()]), a message says so, once per R session.
+#' * When a run stops with status `OUTPUT_TRUNCATED` or `OUTPUT_REPETITION`,
+#'   a warning says the transcript is partial.
+#' * When a run over more than 20 minutes fails with "out of memory" or
+#'   `INPUT_TOO_LONG`, the error says so.
+#' * When a run ends with status OK but its last segment ends more than 3
+#'   minutes (and more than 5%) before the audio does, a warning gives where
+#'   the transcript ends. The library cannot tell a model that stopped early
+#'   from one that reached the end, so this is the only sign of it; trailing
+#'   silence sets it off too.
+#'
 #' @return A [transcribe_result] object.
 #'
 #' @examplesIf FALSE
@@ -135,6 +195,9 @@ transcribe_run <- function(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -153,6 +216,9 @@ transcribe_run <- function(
     pnc = pnc,
     itn = itn,
     diarize = diarize,
+    vocabulary = vocabulary,
+    prompt = prompt,
+    transcript_style = transcript_style,
     keep_special_tags = keep_special_tags,
     spec_k_drafts = spec_k_drafts,
     family = family
@@ -164,17 +230,143 @@ transcribe_run <- function(
     old_verbosity <- transcribe_set_verbosity("info")
     on.exit(transcribe_set_verbosity(old_verbosity), add = TRUE)
   }
+  secs <- length(pcm) / 16000
+  # transcribe_long() runs chunks through here, and handles all of this itself.
+  hints <- !isTRUE(the$in_long)
+  if (hints && secs > long_audio_seconds) {
+    max_audio <- tryCatch(
+      transcribe_session_limits(session)$effective_max_audio,
+      error = function(e) Inf
+    )
+    inform_long_audio(secs, max_audio)
+  }
+
   tick <- maybe_ticker(
     progress,
     verbose,
-    length(pcm) / 16000,
+    secs,
     envir = environment()
   )
 
-  raw <- with_native_log(
-    cpp_run(ptr, pcm, opts, isTRUE(interruptible), tick, tick_interval())
+  run_env <- environment()
+  raw <- tryCatch(
+    with_native_log(
+      cpp_run(ptr, pcm, opts, isTRUE(interruptible), tick, tick_interval())
+    ),
+    error = function(e) {
+      if (hints) abort_with_long_hint(e, secs, call = run_env)
+      stop(e)
+    }
   )
-  new_transcribe_result(raw, audio_seconds = length(pcm) / 16000)
+  res <- new_transcribe_result(raw, audio_seconds = secs)
+  if (hints) {
+    warn_partial(res)
+    warn_coverage(res)
+  }
+  res
+}
+
+#' Audio longer than this gets pointed at transcribe_long()
+#' @noRd
+long_audio_seconds <- 20 * 60
+
+#' Before a long run on a model with a hard length limit: mention
+#' transcribe_long(), once per R session
+#' @noRd
+inform_long_audio <- function(secs, max_audio) {
+  if (!is.finite(max_audio) || secs <= long_audio_seconds) {
+    return(invisible(FALSE))
+  }
+  cli::cli_inform(
+    c(
+      "i" = "This recording is {format_duration(secs)} long, and this model takes at most {format_duration(max_audio)} per run.",
+      " " = "{.fn transcribe_long} transcribes it in chunks, which needs much less memory and is usually much faster than one pass."
+    ),
+    .frequency = "once",
+    .frequency_id = "rtranscribe_long_audio"
+  )
+  invisible(TRUE)
+}
+
+#' Re-raise a run error on long audio with a pointer to transcribe_long()
+#'
+#' Only for the two errors chunking fixes: running out of memory (status 7,
+#' or a backend that says so in its own words) and INPUT_TOO_LONG (17).
+#' @noRd
+abort_with_long_hint <- function(e, secs, call) {
+  msg <- conditionMessage(e)
+  oom <- grepl("(status 7)", msg, fixed = TRUE) ||
+    grepl("out of memory", msg, ignore.case = TRUE)
+  too_long <- grepl("(status 17)", msg, fixed = TRUE)
+  if (secs <= long_audio_seconds || !(oom || too_long)) {
+    return(invisible(NULL))
+  }
+  cli::cli_abort(
+    c(
+      "{msg}",
+      "i" = if (oom) {
+        "{.fn transcribe_long} transcribes {format_duration(secs)} of audio in chunks, each of which needs far less memory."
+      } else {
+        "{.fn transcribe_long} transcribes it in chunks that each fit the model's limit."
+      }
+    ),
+    call = call
+  )
+}
+
+#' Warn that a run stopped before the end of the audio, as the library says
+#' @noRd
+warn_partial <- function(res) {
+  # 18 is OUTPUT_TRUNCATED, 19 OUTPUT_REPETITION.
+  if (!res$status %in% c(18L, 19L)) {
+    return(invisible(FALSE))
+  }
+  why <- if (identical(res$status, 18L)) {
+    "The model ran out of room for output before the end of the audio."
+  } else {
+    "The model began repeating itself and was stopped."
+  }
+  cli::cli_warn(c(
+    "The transcript is partial.",
+    "x" = why,
+    "i" = "{.fn transcribe_long} transcribes in shorter chunks, and runs a chunk that stops like this again as two halves."
+  ))
+  invisible(TRUE)
+}
+
+#' Warn when a transcript with status OK ends long before the audio does
+#'
+#' The library cannot tell a model that emits end-of-stream early from one
+#' that reached the end, so this is the only place an early stop shows up.
+#' @noRd
+warn_coverage <- function(res) {
+  secs <- res$audio_seconds
+  seg <- res$segments
+  if (
+    !identical(res$status, 0L) ||
+      identical(res$timestamp_kind, "none") ||
+      nrow(seg) == 0L ||
+      is.na(secs)
+  ) {
+    return(invisible(FALSE))
+  }
+  last <- max(seg$end, na.rm = TRUE)
+  if (!is.finite(last) || secs - last <= max(180, 0.05 * secs)) {
+    return(invisible(FALSE))
+  }
+  cli::cli_warn(c(
+    "The transcript ends at {format_mmss(last)} of {format_mmss(secs)}.",
+    "i" = "Unless the rest is silence, the model stopped early without reporting it.",
+    "i" = "{.fn transcribe_long} transcribes long recordings in chunks."
+  ))
+  invisible(TRUE)
+}
+
+#' Seconds as m:ss, minutes unbounded ("60:38")
+#' @noRd
+format_mmss <- function(seconds) {
+  s <- as.integer(round(seconds))
+  sprintf("%d:%02d", s %/% 60L, s %% 60L)
 }
 
 #' Transcribe several clips in one call
@@ -213,6 +405,9 @@ transcribe_run_batch <- function(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -256,6 +451,9 @@ transcribe_run_batch <- function(
     pnc = pnc,
     itn = itn,
     diarize = diarize,
+    vocabulary = vocabulary,
+    prompt = prompt,
+    transcript_style = transcript_style,
     keep_special_tags = keep_special_tags,
     spec_k_drafts = spec_k_drafts,
     family = family
@@ -335,6 +533,9 @@ transcribe <- function(
   diarize = NULL,
   pnc = NULL,
   itn = NULL,
+  vocabulary = NULL,
+  prompt = NULL,
+  transcript_style = NULL,
   keep_special_tags = FALSE,
   spec_k_drafts = NULL,
   family = NULL,
@@ -355,6 +556,9 @@ transcribe <- function(
     diarize = diarize,
     pnc = pnc,
     itn = itn,
+    vocabulary = vocabulary,
+    prompt = prompt,
+    transcript_style = transcript_style,
     keep_special_tags = keep_special_tags,
     spec_k_drafts = spec_k_drafts,
     family = family,
@@ -378,7 +582,23 @@ as_session <- function(model, n_threads = NULL) {
     # One-shot path: the native session owns the model it loads, so a single
     # finalizer frees both.
     n_threads <- check_scalar_int(n_threads) %||% 0L
-    sptr <- with_native_log(cpp_open(path, "auto", 0L, n_threads, "auto", 0L))
+    sptr <- tryCatch(
+      with_native_log(cpp_open(path, "auto", 0L, n_threads, "auto", 0L)),
+      error = function(e) {
+        # 20 is TRANSCRIBE_ERR_UNSUPPORTED_ROLE: not a transcription model.
+        if (grepl("(status 20)", conditionMessage(e), fixed = TRUE)) {
+          cli::cli_abort(
+            c(
+              "{.file {basename(path)}} is not a transcription model.",
+              "i" = "A diarization model goes to {.fn transcribe_diarize}."
+            ),
+            parent = e,
+            call = NULL
+          )
+        }
+        stop(e)
+      }
+    )
     mptr <- cpp_session_model(sptr)
     mdl <- if (is.null(mptr)) NULL else new_transcribe_model(mptr, path)
     return(new_transcribe_session(sptr, mdl))

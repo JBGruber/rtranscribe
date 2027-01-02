@@ -14,10 +14,15 @@
 #if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL)
 #    include "ggml-metal.h"
 #endif
+#if defined(__APPLE__)
+#    include <TargetConditionals.h>
+#endif
 #include "transcribe-backend.h"
+#include "transcribe-env.h"
 #include "transcribe-log.h"
 #include "transcribe-path.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +62,43 @@ bool metal_backend_lacks_simdgroup_mm(ggml_backend_t be, ggml_backend_dev_t dev)
 
 namespace {
 
+#if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL) && !TARGET_OS_IPHONE
+bool metal_noop_abort(void * /*user_data*/) {
+    return false;
+}
+#endif
+
+// Keep ggml-metal's overlapped commit path on macOS. Since ggml 1.1, a Metal
+// backend with one command-buffer thread (the macOS default), no abort
+// callback and no capture encodes the graph in 256-node chunks and commits
+// each chunk only once it is fully encoded, so a graph under 256 nodes (e.g.
+// a small decoder's per-token step) is encoded completely while the GPU
+// idles (measured: +17-18% Metal decode time for a 221-node step graph).
+// With an abort callback set, ggml-metal keeps its pre-1.1 path instead: the
+// first max(64, 10%) nodes are committed at once and the rest is encoded on a
+// worker thread while the GPU runs them. Same kernels and graph either way,
+// so the results are unchanged.
+//
+// The callback is a no-op, not the session's transcribe_set_abort_callback:
+// backends belong to the model and are shared by all of its sessions, while
+// the abort callback is per session; and ggml-metal only ever calls the
+// backend callback in its GPU-capture debug path. Cancellation stays where it
+// is: sessions poll their callback at chunk / decode-step boundaries.
+//
+// Set once per Metal backend, at creation, so before any scheduler exists.
+// Not on iOS: there ggml defaults to 8 command-buffer threads, never takes
+// the chunked path, and with an abort callback set it only commits the first
+// two command buffers itself.
+void metal_keep_overlapped_commit(ggml_backend_t be) {
+#if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL) && !TARGET_OS_IPHONE
+    if (be != nullptr && ggml_backend_is_metal(be)) {
+        ggml_backend_metal_set_abort_callback(be, metal_noop_abort, nullptr);
+    }
+#else
+    (void) be;
+#endif
+}
+
 // Device init can throw from GPU drivers. Treat that like nullptr so AUTO can
 // keep probing and explicit backend requests fail cleanly.
 //
@@ -73,7 +115,9 @@ ggml_backend_t dev_init_checked(ggml_backend_dev_t dev, const char * error_tag) 
                 throw std::runtime_error("TRANSCRIBE_TEST_DEV_INIT_THROW fault injection");
             }
         }
-        return ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        metal_keep_overlapped_commit(be);
+        return be;
     } catch (const std::exception & e) {
         log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: device \"%s\" init threw: %s - skipping it", error_tag, name, e.what());
         return nullptr;
@@ -187,40 +231,47 @@ bool valid_backend_request(int raw) {
         case TRANSCRIBE_BACKEND_VULKAN:
         case TRANSCRIBE_BACKEND_CPU_ACCEL:
         case TRANSCRIBE_BACKEND_CUDA:
+        case TRANSCRIBE_BACKEND_ROCM:
             return true;
     }
     return false;
 }
 
-// Resolve a BackendPlan for an explicit device selection (gpu_device > 0).
-// `dev_index` is a global ggml registry index. The selected device becomes
-// the primary; `requested` constrains what kind it must be. Only GPU/IGPU
-// devices are selectable this way — strict/accel CPU requests reject a
-// non-zero gpu_device before reaching here. The assembled plan mirrors the
-// specific-GPU path: primary GPU, then ACCEL, then CPU last as the fallback.
-transcribe_status init_backends_explicit_index(transcribe_backend_request requested,
-                                               int                        dev_index,
-                                               const char *               error_tag,
-                                               BackendPlan &              out) {
-    const size_t n = ggml_backend_dev_count();
-    if (dev_index < 0 || static_cast<size_t>(dev_index) >= n) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: gpu_device %d out of range [0, %zu)", error_tag, dev_index, n);
+// Resolve a BackendPlan for an exact process-local device handle. The handle
+// must be one currently registered with ggml. GPU primaries retain ACCEL + CPU
+// scheduler fallbacks; an exact CPU primary is strict CPU unless CPU_ACCEL was
+// requested, in which case host-memory accelerators are layered ahead of it.
+transcribe_status init_backends_explicit_device(transcribe_backend_request requested,
+                                                transcribe_device_t        device,
+                                                const char *               error_tag,
+                                                BackendPlan &              out) {
+    ggml_backend_dev_t dev        = reinterpret_cast<ggml_backend_dev_t>(device);
+    bool               registered = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        if (ggml_backend_dev_get(i) == dev) {
+            registered = true;
+            break;
+        }
+    }
+    if (!registered) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: device handle is not registered with this runtime", error_tag);
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
-    ggml_backend_dev_t dev      = ggml_backend_dev_get(static_cast<size_t>(dev_index));
-    const auto         dev_type = ggml_backend_dev_type(dev);
-    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: gpu_device %d (%s) is not a GPU device", error_tag, dev_index,
+    const auto dev_type = ggml_backend_dev_type(dev);
+    if (dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: accelerator device %s cannot be a model primary", error_tag,
                 ggml_backend_dev_name(dev));
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
-    const BackendKind got = classify_device(dev);
-
-    // A specific vendor request pins the kind; AUTO accepts any GPU.
-    BackendKind wanted = BackendKind::Unknown;  // Unknown == "any GPU" (AUTO)
+    const BackendKind got    = classify_device(dev);
+    BackendKind       wanted = BackendKind::Unknown;
     switch (requested) {
+        case TRANSCRIBE_BACKEND_CPU:
+        case TRANSCRIBE_BACKEND_CPU_ACCEL:
+            wanted = BackendKind::Cpu;
+            break;
         case TRANSCRIBE_BACKEND_METAL:
             wanted = BackendKind::Metal;
             break;
@@ -230,31 +281,30 @@ transcribe_status init_backends_explicit_index(transcribe_backend_request reques
         case TRANSCRIBE_BACKEND_CUDA:
             wanted = BackendKind::Cuda;
             break;
+        case TRANSCRIBE_BACKEND_ROCM:
+            wanted = BackendKind::Rocm;
+            break;
         case TRANSCRIBE_BACKEND_AUTO:
             break;
         default:
-            // CPU / CPU_ACCEL never reach here (caller rejects nonzero
-            // gpu_device for them); anything else is a programming error.
             return TRANSCRIBE_ERR_INVALID_ARG;
     }
     if (wanted != BackendKind::Unknown && got != wanted) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: gpu_device %d is a %s device but %s was requested", error_tag,
-                dev_index, kind_name(got), kind_name(wanted));
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: selected %s device does not match requested %s backend", error_tag,
+                kind_name(got), kind_name(wanted));
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
-    ggml_backend_t gpu_be = dev_init_checked(dev, error_tag);
-    if (gpu_be == nullptr) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: failed to initialize gpu_device %d (%s)", error_tag, dev_index,
+    ggml_backend_t primary = dev_init_checked(dev, error_tag);
+    if (primary == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: failed to initialize selected device %s", error_tag,
                 ggml_backend_dev_name(dev));
         return TRANSCRIBE_ERR_BACKEND;
     }
-    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: using %s backend (gpu_device %d): %s", error_tag, kind_name(got), dev_index,
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: using selected %s device: %s", error_tag, kind_name(got),
             ggml_backend_dev_name(dev));
 
-    // An explicit device index is always honored: warn only (same gate as
-    // try_init_kind).
-    if (got == BackendKind::Metal && metal_backend_lacks_simdgroup_mm(gpu_be, dev)) {
+    if (got == BackendKind::Metal && metal_backend_lacks_simdgroup_mm(primary, dev)) {
         const char * dname = ggml_backend_dev_name(dev);
         log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
                 "%s: Metal device \"%s\" has no simdgroup matrix multiply "
@@ -262,12 +312,18 @@ transcribe_status init_backends_explicit_index(transcribe_backend_request reques
                 error_tag, dname != nullptr ? dname : "?");
     }
 
-    out.primary      = gpu_be;
+    out.primary      = primary;
     out.primary_kind = got;
-    out.scheduler_list.push_back(gpu_be);
+    if (got == BackendKind::Cpu) {
+        if (requested == TRANSCRIBE_BACKEND_CPU_ACCEL) {
+            append_accel_backends(out.scheduler_list, error_tag);
+        }
+        out.scheduler_list.push_back(primary);
+        return TRANSCRIBE_OK;
+    }
 
+    out.scheduler_list.push_back(primary);
     append_accel_backends(out.scheduler_list, error_tag);
-
     ggml_backend_t cpu_be = init_cpu_backend(error_tag);
     if (cpu_be == nullptr) {
         return TRANSCRIBE_ERR_BACKEND;
@@ -279,7 +335,7 @@ transcribe_status init_backends_explicit_index(transcribe_backend_request reques
 }  // namespace
 
 transcribe_status init_backends(transcribe_backend_request requested,
-                                int                        gpu_device,
+                                transcribe_device_t        device,
                                 const char *               error_tag,
                                 BackendPlan &              out) {
     // Read the request as raw bytes before any enum-typed load: a C caller
@@ -293,26 +349,15 @@ transcribe_status init_backends(transcribe_backend_request requested,
     out.requested = static_cast<transcribe_backend_request>(
         valid_backend_request(requested_raw) ? requested_raw : TRANSCRIBE_BACKEND_AUTO);
 
-    // Explicit device selection. 0 is "auto / first of kind" and falls
-    // through to the per-request logic below; a negative index is always
-    // invalid; a positive index pins a specific GPU/IGPU device.
-    if (gpu_device < 0) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: gpu_device must be >= 0 (got %d)", error_tag, gpu_device);
-        return TRANSCRIBE_ERR_INVALID_ARG;
-    }
-    if (gpu_device > 0) {
+    // A non-NULL handle pins one exact registered device. Validate the raw
+    // backend value before passing its enum representation onward.
+    if (device != nullptr) {
         if (!valid_backend_request(requested_raw)) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: invalid transcribe_backend_request value %d", error_tag,
                     requested_raw);
             return TRANSCRIBE_ERR_INVALID_ARG;
         }
-        // gpu_device names a GPU; a CPU-only request has nothing to select.
-        if (requested_raw == TRANSCRIBE_BACKEND_CPU || requested_raw == TRANSCRIBE_BACKEND_CPU_ACCEL) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: gpu_device %d is invalid for a CPU backend request", error_tag,
-                    gpu_device);
-            return TRANSCRIBE_ERR_INVALID_ARG;
-        }
-        return init_backends_explicit_index(out.requested, gpu_device, error_tag, out);
+        return init_backends_explicit_device(out.requested, device, error_tag, out);
     }
 
     // Explicit switch over the enum so an unknown / garbage value
@@ -349,6 +394,7 @@ transcribe_status init_backends(transcribe_backend_request requested,
         case TRANSCRIBE_BACKEND_METAL:
         case TRANSCRIBE_BACKEND_VULKAN:
         case TRANSCRIBE_BACKEND_CUDA:
+        case TRANSCRIBE_BACKEND_ROCM:
             {
                 // Specific GPU backend request: must find a matching device
                 // or fail. ACCEL is still layered on because it's host-memory
@@ -363,6 +409,9 @@ transcribe_status init_backends(transcribe_backend_request requested,
                         break;
                     case TRANSCRIBE_BACKEND_CUDA:
                         wanted = BackendKind::Cuda;
+                        break;
+                    case TRANSCRIBE_BACKEND_ROCM:
+                        wanted = BackendKind::Rocm;
                         break;
                     default:
                         break;
@@ -435,10 +484,278 @@ transcribe_status init_backends(transcribe_backend_request requested,
     return TRANSCRIBE_ERR_INVALID_ARG;
 }
 
-transcribe_status stream_tensor_data(const std::string &  path,
-                                     const gguf_context * gguf_data,
-                                     ggml_context *       ctx_meta,
-                                     const char *         error_tag) {
+// ---------------------------------------------------------------------------
+// Weight storage: memory-mapped where the device can use host memory,
+// copied into a backend buffer otherwise.
+// ---------------------------------------------------------------------------
+
+void WeightStorage::reset() noexcept {
+    // Buffers before the mapping. A host-pointer buffer only wraps the pages
+    // (its free never touches them), but it must not outlive them.
+    safe_buffer_free(mapped_buffer_);
+    mapped_buffer_ = nullptr;
+    safe_buffer_free(copy_buffer_);
+    copy_buffer_ = nullptr;
+    file_.reset();
+}
+
+bool WeightStorage::is_mapped(const ggml_tensor * t) const noexcept {
+    return t != nullptr && mapped_buffer_ != nullptr && t->buffer == mapped_buffer_;
+}
+
+bool mmap_allowed(const transcribe_model_load_params * params) {
+    if (params != nullptr && params->no_mmap) {
+        return false;
+    }
+    return !env::flag("TRANSCRIBE_NO_MMAP");
+}
+
+namespace {
+
+constexpr double k_mib = 1024.0 * 1024.0;
+
+// The primary device can keep weights in a wrapped host allocation. ggml says
+// so through buffer_from_host_ptr (CPU, Metal) and mmap_support (false for
+// integrated CUDA/Vulkan GPUs). Pre-Apple7 Metal GPUs are also excluded: they
+// include the discrete AMD GPUs of Intel Macs, whose weights belong in VRAM
+// rather than in shared system memory.
+bool device_can_map(const BackendPlan & plan, ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.buffer_from_host_ptr || !props.caps.mmap_support) {
+        return false;
+    }
+    if (plan.primary_kind == BackendKind::Metal && metal_backend_lacks_simdgroup_mm(plan.primary, dev)) {
+        return false;
+    }
+    return true;
+}
+
+struct MapCounts {
+    size_t n_mapped     = 0;
+    size_t mapped_bytes = 0;
+    size_t n_layout     = 0;  // in-memory type/size differs from the file (converted at load)
+    size_t n_misaligned = 0;  // file offset not aligned for the device
+};
+
+// Map every tensor of ctx_meta whose file bytes are usable as-is. When nothing
+// can be mapped, `file` and `out_buffer` are left empty, `why` says why, and
+// the result is still TRANSCRIBE_OK: the caller copies everything instead.
+transcribe_status map_weights(const std::string &     path,
+                              const gguf_context *    gguf_data,
+                              ggml_context *          ctx_meta,
+                              ggml_backend_dev_t      dev,
+                              const char *            error_tag,
+                              MappedFile &            file,
+                              ggml_backend_buffer_t & out_buffer,
+                              MapCounts &             counts,
+                              std::string &           why) {
+    if (!file.open(path, &why)) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: cannot memory-map %s (%s); copying weights instead", error_tag,
+                path.c_str(), why.c_str());
+        why = "memory mapping failed";
+        return TRANSCRIBE_OK;
+    }
+
+    const size_t file_size   = file.size();
+    const size_t data_offset = gguf_get_data_offset(gguf_data);
+    char *       base        = static_cast<char *>(file.addr());
+
+    struct Candidate {
+        ggml_tensor * t;
+        char *        addr;
+    };
+
+    std::vector<Candidate> candidates;
+    size_t                 max_tensor_size = 0;
+    if (data_offset <= file_size) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+            if (t->data != nullptr || t->buffer != nullptr || t->view_src != nullptr) {
+                continue;  // already has storage
+            }
+            const int64_t idx = gguf_find_tensor(gguf_data, ggml_get_name(t));
+            if (idx < 0) {
+                continue;  // stream_tensor_data reports it
+            }
+            const size_t nbytes = ggml_nbytes(t);
+            if (gguf_get_tensor_type(gguf_data, idx) != t->type || gguf_get_tensor_size(gguf_data, idx) != nbytes ||
+                !ggml_is_contiguous(t)) {
+                ++counts.n_layout;
+                continue;
+            }
+            const size_t toffset = gguf_get_tensor_offset(gguf_data, idx);
+            if (toffset > file_size - data_offset || nbytes > file_size - data_offset - toffset) {
+                continue;  // runs past EOF: the stream reports the truncation
+            }
+            candidates.push_back({ t, base + data_offset + toffset });
+            max_tensor_size = std::max(max_tensor_size, nbytes);
+        }
+    }
+    if (candidates.empty()) {
+        file.reset();
+        why = "no tensor is stored as-is in the file";
+        return TRANSCRIBE_OK;
+    }
+
+    // Wrap the whole page-aligned mapping, not just the data section: ggml's
+    // CPU host-pointer buffer asserts 32-byte alignment of its base, which a
+    // GGUF with general.alignment < 32 would not give data_offset.
+    ggml_backend_buffer_t buffer = ggml_backend_dev_buffer_from_host_ptr(dev, base, file_size, max_tensor_size);
+    if (buffer == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: %s cannot wrap the memory-mapped file; copying weights instead",
+                error_tag, ggml_backend_dev_name(dev));
+        file.reset();
+        why = "device could not wrap the mapping";
+        return TRANSCRIBE_OK;
+    }
+
+    const size_t alignment = ggml_backend_buffer_get_alignment(buffer);
+    for (const Candidate & c : candidates) {
+        const size_t nbytes = ggml_nbytes(c.t);
+        if (alignment > 1 && reinterpret_cast<uintptr_t>(c.addr) % alignment != 0) {
+            ++counts.n_misaligned;
+            continue;
+        }
+        if (ggml_backend_buffer_get_alloc_size(buffer, c.t) != nbytes) {
+            ++counts.n_layout;
+            continue;
+        }
+        if (ggml_backend_tensor_alloc(buffer, c.t, c.addr) != GGML_STATUS_SUCCESS) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s rejected memory-mapped tensor \"%s\"", error_tag,
+                    ggml_backend_dev_name(dev), ggml_get_name(c.t));
+            out_buffer = buffer;  // owned by the storage from here; tensors may point into it
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        ++counts.n_mapped;
+        counts.mapped_bytes += nbytes;
+    }
+    if (counts.n_mapped == 0) {
+        safe_buffer_free(buffer);
+        file.reset();
+        why = counts.n_misaligned > 0 ? "tensors misaligned in the file" : "no tensor is stored as-is in the file";
+        return TRANSCRIBE_OK;
+    }
+
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    out_buffer = buffer;
+    return TRANSCRIBE_OK;
+}
+
+}  // namespace
+
+transcribe_status allocate_copied_weights(ggml_context *      ctx_meta,
+                                          const BackendPlan & plan,
+                                          const char *        error_tag,
+                                          WeightStorage &     out) {
+    bool any_unallocated = false;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+        if (t->data == nullptr && t->view_src == nullptr) {
+            any_unallocated = true;
+            break;
+        }
+    }
+    if (!any_unallocated) {
+        return TRANSCRIBE_OK;
+    }
+    if (out.copy_buffer_ != nullptr || plan.primary == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: weight storage already allocated or no primary backend", error_tag);
+        return TRANSCRIBE_ERR_BACKEND;
+    }
+
+    // Allocates only the tensors that have no storage yet.
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx_meta, plan.primary);
+    if (buffer == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_alloc_ctx_tensors failed", error_tag);
+        return TRANSCRIBE_ERR_OOM;
+    }
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    out.copy_buffer_ = buffer;
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status allocate_weights(const std::string &                  path,
+                                   const gguf_context *                 gguf_data,
+                                   ggml_context *                       ctx_meta,
+                                   const BackendPlan &                  plan,
+                                   const transcribe_model_load_params * params,
+                                   const char *                         error_tag,
+                                   WeightStorage &                      out) {
+    if (plan.primary == nullptr || gguf_data == nullptr || ctx_meta == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(plan.primary);
+
+    std::string why;
+    MapCounts   counts;
+    if (!mmap_allowed(params)) {
+        why = "memory mapping disabled";
+    } else if (!MappedFile::supported()) {
+        why = "memory mapping unsupported on this platform";
+    } else if (!device_can_map(plan, dev)) {
+        why = "device keeps weights in its own memory";
+    } else if (const transcribe_status st =
+                   map_weights(path, gguf_data, ctx_meta, dev, error_tag, out.file_, out.mapped_buffer_, counts, why);
+               st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    if (const transcribe_status st = allocate_copied_weights(ctx_meta, plan, error_tag, out); st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    size_t n_copied = 0, copied_bytes = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+        if (out.copy_buffer_ != nullptr && t->buffer == out.copy_buffer_) {
+            ++n_copied;
+            copied_bytes += ggml_nbytes(t);
+        }
+    }
+    if (counts.n_mapped == 0) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: weights copied: %.1f MiB in %s (%s)", error_tag, copied_bytes / k_mib,
+                out.copy_buffer_ != nullptr ? ggml_backend_buffer_name(out.copy_buffer_) : "-", why.c_str());
+    } else if (n_copied == 0) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: weights memory-mapped: %.1f MiB in %s", error_tag,
+                counts.mapped_bytes / k_mib, ggml_backend_buffer_name(out.mapped_buffer_));
+    } else {
+        char reasons[96];
+        if (counts.n_layout > 0 && counts.n_misaligned > 0) {
+            std::snprintf(reasons, sizeof(reasons), "%zu converted at load, %zu misaligned in the file",
+                          counts.n_layout, counts.n_misaligned);
+        } else if (counts.n_misaligned > 0) {
+            std::snprintf(reasons, sizeof(reasons), "misaligned in the file");
+        } else {
+            std::snprintf(reasons, sizeof(reasons), "converted at load");
+        }
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO,
+                "%s: weights memory-mapped: %.1f MiB in %s; %zu tensors (%.1f MiB) copied (%s)", error_tag,
+                counts.mapped_bytes / k_mib, ggml_backend_buffer_name(out.mapped_buffer_), n_copied,
+                copied_bytes / k_mib, reasons);
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status load_weights(const std::string &                  path,
+                               const gguf_context *                 gguf_data,
+                               ggml_context *                       ctx_meta,
+                               const BackendPlan &                  plan,
+                               const transcribe_model_load_params * params,
+                               const char *                         error_tag,
+                               WeightStorage &                      out) {
+    if (const transcribe_status st = allocate_weights(path, gguf_data, ctx_meta, plan, params, error_tag, out);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    return stream_tensor_data(path, gguf_data, ctx_meta, error_tag, &out);
+}
+
+transcribe_status stream_tensor_data(const std::string &   path,
+                                     const gguf_context *  gguf_data,
+                                     ggml_context *        ctx_meta,
+                                     const char *          error_tag,
+                                     const WeightStorage * skip) {
     // std::ifstream rather than going through gguf's loader a third
     // time: ifstream::seekg takes a streamoff (signed 64-bit on every
     // platform we target), so multi-GB tensor offsets work without
@@ -449,10 +766,20 @@ transcribe_status stream_tensor_data(const std::string &  path,
         return TRANSCRIBE_ERR_GGUF;
     }
 
+    // Uploads go through a bounded staging buffer: ggml_backend_tensor_set
+    // stages each call whole, and for device memory the host cannot map,
+    // Vulkan grows a per-device staging buffer, kept for the life of the
+    // process, to the largest single write (243 MiB for Qwen3-ASR-1.7B's token
+    // embedding), on top of ours.
+    constexpr size_t k_stage_chunk = size_t(16) << 20;
+
     const size_t         data_offset = gguf_get_data_offset(gguf_data);
     std::vector<uint8_t> staging;
 
     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+        if (skip != nullptr && skip->is_mapped(t)) {
+            continue;  // already backed by the file bytes
+        }
         const int64_t idx = gguf_find_tensor(gguf_data, t->name);
         if (idx < 0) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: tensor \"%s\" not in gguf data", error_tag, t->name);
@@ -469,21 +796,36 @@ transcribe_status stream_tensor_data(const std::string &  path,
             return TRANSCRIBE_ERR_GGUF;
         }
 
-        if (staging.size() < nbytes) {
-            staging.resize(nbytes);
-        }
-        fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes));
-        if (!fin) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: short read for tensor \"%s\" (%zu bytes)", error_tag, t->name,
-                    nbytes);
-            return TRANSCRIBE_ERR_GGUF;
+        // Host buffers (the CPU) take the file bytes directly: no staging
+        // copy. Everything else (Metal, Vulkan, CUDA, ...) is uploaded in
+        // chunks through ggml_backend_tensor_set, which needs a buffer type
+        // that accepts partial writes: every default one does (ggml's CPU
+        // repack buffers would not, and assert).
+        if (t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer)) {
+            fin.read(static_cast<char *>(t->data), static_cast<std::streamsize>(nbytes));
+            if (!fin) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: short read for tensor \"%s\" (%zu bytes)", error_tag, t->name,
+                        nbytes);
+                return TRANSCRIBE_ERR_GGUF;
+            }
+            continue;
         }
 
-        // ggml_backend_tensor_set is the right call regardless of
-        // backend: on host buffers (CPU + Metal unified memory on
-        // Apple Silicon) it's a memcpy; on discrete GPUs it does
-        // the upload.
-        ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
+        const size_t chunk = std::min(nbytes, k_stage_chunk);
+        if (staging.size() < chunk) {
+            staging.resize(chunk);
+        }
+        for (size_t done = 0; done < nbytes;) {
+            const size_t n = std::min(nbytes - done, staging.size());
+            fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(n));
+            if (!fin) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: short read for tensor \"%s\" (%zu bytes)", error_tag, t->name,
+                        nbytes);
+                return TRANSCRIBE_ERR_GGUF;
+            }
+            ggml_backend_tensor_set(t, staging.data(), done, n);
+            done += n;
+        }
     }
 
     return TRANSCRIBE_OK;
@@ -515,7 +857,7 @@ transcribe_status promote_conv_pw_f16_to_f32_on_cpu(const BackendPlan &         
     ggml_init_params params   = { ctx_size, nullptr, true };
     ggml_context *   ctx      = ggml_init(params);
     if (ctx == nullptr) {
-        return TRANSCRIBE_ERR_BACKEND;
+        return TRANSCRIBE_ERR_OOM;
     }
 
     // Allocate F32 replacements in the new ctx, matching each source's
@@ -526,7 +868,7 @@ transcribe_status promote_conv_pw_f16_to_f32_on_cpu(const BackendPlan &         
         ggml_tensor * r = ggml_new_tensor(ctx, GGML_TYPE_F32, ggml_n_dims(s.src), s.src->ne);
         if (r == nullptr) {
             ggml_free(ctx);
-            return TRANSCRIBE_ERR_BACKEND;
+            return TRANSCRIBE_ERR_OOM;
         }
         ggml_set_name(r, s.src->name);
         replacements.push_back(r);
@@ -536,7 +878,7 @@ transcribe_status promote_conv_pw_f16_to_f32_on_cpu(const BackendPlan &         
     if (buffer == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: conv_pw f32 promotion buffer alloc failed", error_tag);
         ggml_free(ctx);
-        return TRANSCRIBE_ERR_BACKEND;
+        return TRANSCRIBE_ERR_OOM;
     }
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 

@@ -272,6 +272,54 @@ reaches `"word"`, and the remaining families report `"none"`.
 whatever the model can produce, and `res$timestamp_kind` reports what
 you actually got.
 
+## Long recordings
+
+An hour-long meeting is too much for one run with some models.
+MOSS-Transcribe-Diarize, for one, sizes its memory to the whole
+recording: one pass over an hour runs out of memory on a GPU and takes
+hours on a CPU. `transcribe_long()` cuts the recording into 10-minute
+chunks at quiet points, transcribes them with one session, and stitches
+the pieces back into one result. A diarization model run over the whole
+recording keeps the speaker ids the same from start to end:
+
+```r
+res <- transcribe_long(
+  "meeting.mp4",
+  "MOSS-Transcribe-Diarize",
+  diarizer = "Nemotron-3-Diarization", # 109 MB, up to 8 speakers
+  checkpoint = "meeting.rds"           # finished chunks survive Ctrl-C
+)
+res$chunks   # one row per chunk: where it was cut, its status, its run time
+res$segments # speaker_id holds across the recording
+```
+
+On a 60-minute meeting with 8 people, this took under 5 minutes on an
+integrated GPU (Radeon 8060S, Vulkan) and found all 8 speakers.
+
+Without a diarizer, the model's own speaker labels are linked from chunk
+to chunk through the 30-second overlaps. Someone who says nothing during
+an overlap gets a new id, so one person can end up with several (24 ids
+for the 8 people in that meeting), and a warning says so.
+
+The diarizer also gives speakers to a model that cannot tell them apart
+itself. With word timestamps, a segment is split where the speaker
+changes:
+
+```r
+transcribe_long(
+  "meeting.mp4",
+  "parakeet-tdt-0.6b-v3",
+  diarizer = "Nemotron-3-Diarization",
+  timestamps = "word"
+)
+```
+
+`transcribe_diarize()` returns the speaker turns alone.
+`transcribe_run()` points at `transcribe_long()` when a recording is
+long enough for that to matter, and warns when a transcript ends minutes
+before the audio does: that is how a model that stops early without
+saying so shows up.
+
 ## Model-specific options
 
 Some families expose knobs that do not generalise. They are passed with

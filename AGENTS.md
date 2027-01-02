@@ -22,16 +22,16 @@ Distribution is GitHub + r-universe. **Not CRAN** yet, which is why the
 
 | Path | What lives there |
 | --- | --- |
-| `R/` | The whole R API, ~1.9k lines, one file per concern |
-| `src/transcribe_glue.cpp` | The only hand-written C++ (~1.1k lines). All `[[Rcpp::export]]` entry points |
+| `R/` | The whole R API, ~3.9k lines, one file per concern |
+| `src/transcribe_glue.cpp` | The only hand-written C++ (~1.4k lines). All `[[Rcpp::export]]` entry points |
 | `src/RcppExports.cpp`, `R/RcppExports.R` | Generated — never edit by hand |
-| `src/transcribe-cpp/` | Vendored upstream tree (16 MB: CPU plus the Vulkan/CUDA/Metal sources, only CPU is compiled by default), plus `VENDOR` provenance |
+| `src/transcribe-cpp/` | Vendored upstream tree (21 MB: CPU plus the Vulkan/CUDA/Metal sources, only CPU is compiled by default), plus `VENDOR` provenance |
 | `src/Makevars.in`, `Makevars.win.in` | Templates; `configure` substitutes `@PKG_LIBS@` / `@VENDOR_INC@` |
 | `configure`, `cleanup` | Drive the CMake build and tear it down. `.win` variants are unproven |
 | `tools/vendor.sh` | Re-syncs the vendored tree from an upstream ref |
-| `tests/testthat/` | 8 test files plus `helper-rtranscribe.R`, which holds the model-gating skips |
+| `tests/testthat/` | 12 test files plus `helper-rtranscribe.R`, which holds the model-gating skips |
 | `inst/extdata/` | `jfk.wav` (~11 s, offline tests) and `german.wav` (translation test) |
-| `plan.md` | Test plan for the unverified CUDA backend on an RTX 3060 machine (it previously held the original build plan, which the code has superseded) |
+| `plan.md` | The long-recordings plan: what one pass over an hour costs on CPU and GPU, and the design behind `transcribe_long()` |
 
 ### R file map
 
@@ -43,6 +43,8 @@ Distribution is GitHub + r-universe. **Not CRAN** yet, which is why the
 | `run.R` | `build_run_opts()`, `transcribe_run()`, `transcribe_run_batch()`, the one-shot `transcribe()` |
 | `stream.R` | Incremental API: `_begin` / `_feed` / `_finalize` / `_reset` / `_text` / `_state`, plus `transcribe_stream_all()` |
 | `family.R` | `whisper_options()` and the four streaming option constructors |
+| `diarize.R` | `transcribe_diarize()`, the DIARIZE role (Nemotron, Sortformer) |
+| `long.R` | `transcribe_long()` and its pure helpers: `plan_cuts()`, `stitch_chunks()`, `link_speakers()`, `assign_speakers()` |
 | `result.R` | `transcribe_result` class + `print`/`format`/`as.character`/`as.data.frame` |
 | `download.R` | The static `transcribe_registry` tibble, `transcribe_models()`, HF catalogue fetch, downloader |
 | `audio.R` | `transcribe_read_audio()` via `av`, `without_av_noise()` |
@@ -74,9 +76,12 @@ Models and sessions are R external pointers, not `Rcpp::XPtr` (see
 - `Rcpp::XPtr` will not compile with a `NULL` finalizer, and **borrowed**
   handles need exactly that: `cpp_session_model()` hands out a model pointer
   the session owns.
-- Each pointer carries a **tag** (`rtranscribe_model` / `rtranscribe_session`).
-  Passing a session where a model is expected becomes an R error instead of a
-  wild dereference.
+- Each pointer carries a **tag** (`rtranscribe_model` / `rtranscribe_session`
+  / `rtranscribe_diarize_session`). Passing a session where a model is
+  expected becomes an R error instead of a wild dereference.
+- A diarize session stashes its model in `prot`: upstream's rule
+  (`docs/roles.md`) is that the model outlives its sessions, and the model
+  handle is otherwise only reachable from R.
 - A borrowed model handle stashes the owning session in the external pointer's
   `prot` slot, so the session cannot be collected out from under it.
 - Handles do not survive `save()`/`load()`; the address comes back `NULL` and
@@ -104,8 +109,8 @@ The same abort callback doubles as the **only** progress hook there is, which
 is why `transcribe_run(progress =)` shows a spinner and not a percentage:
 
 - The C API has no progress callback. `transcribe_run_params` carries no such
-  field — verified identical from the pinned `v0.1.3-4` all the way to
-  upstream HEAD — and nothing upstream logs a percentage.
+  field (verified absent from `v0.1.3-4` through the vendored `v0.6.0`),
+  and nothing upstream logs a percentage.
 - The position *exists* but never escapes. Whisper's seek loop
   (`arch/whisper/model.cpp`) is `while (seek < total_mel_frames)` with the
   abort poll at the top, so `seek / total_mel_frames` is the fraction. Every
@@ -146,9 +151,10 @@ because the poll fires every decode step). Constraints that are not obvious:
   prefill still running four minutes later, with no tick at any point.
   MOSS on `jfk.wav` was already blank for 43 s of 67 s. So the gap is worst
   on long audio, where progress matters most, and Ctrl-C is dead for the same
-  stretch. Upstream HEAD (`c1fee503`) chunks the prefill (`prefill_chunked()`,
+  stretch. The vendored `v0.6.0` chunks the prefill (`prefill_chunked()`,
   from 80c7011) but polls neither between prefill chunks nor between encoder
-  chunks, so re-vendoring does not fix this. The upstream fix is one
+  chunks (`arch/moss/model.cpp` polls once before the run and once per
+  decode step). The upstream fix is one
   `poll_abort()` in each of those two loops.
 - **The line is therefore drawn before the native call**, not on the first
   tick. `run_ticker()` creates the bar with status `ticker_waiting`
@@ -246,7 +252,7 @@ anything else is deleted), so a new upstream backend cannot silently slip into
 the tarball. Sources being present is not the same as being compiled — see the
 GPU backends section above. It records
 url/ref/describe/sha/abihash in `src/transcribe-cpp/VENDOR`. Currently pinned at
-`v0.1.3-4-gb6a6aca`, abihash `d67a9bd78b964445`.
+`v0.6.0` (`fcdf11c`), abihash `bbf5386cbd965136`.
 
 After re-vendoring, check `include/transcribe.abihash` against the recorded
 value — a change there means the glue may need updating.
@@ -351,6 +357,10 @@ RTRANSCRIBE_TEST_DOWNLOAD=1   # or let the suite fetch them
 ```
 
 Two models are needed because whisper-tiny can neither stream nor diarize.
+`RTRANSCRIBE_TEST_DIARIZER` (a Nemotron-3-Diarization GGUF, 109 MB) enables the
+`transcribe_diarize()` tests and the diarizer path of `transcribe_long()`.
+The hour-long tests in `test-long-diarize.R` take their model and recording
+from further variables, listed above `long_diarize_inputs()` in the helper.
 Models come from
 `https://huggingface.co/handy-computer/<name>-gguf/resolve/main/<name>-Q8_0.gguf`.
 
@@ -367,8 +377,9 @@ Current status: **1 NOTE** (installed size / compilation time), no warnings.
 
 ## State and limitations
 
-- **One commit so far** (`initial commit` on `main`). `test.mp4` and
-  `snowflake.log` at the root are scratch and are gitignored.
+- `snowflake.log` and the `transcribe` shell script at the root are scratch
+  and gitignored. So is `local-test-files/`, which holds the hour-long
+  meetings the long tests were run on.
 - **Windows is supported (CPU only, verified by hand on Rtools45/R 4.5.2).**
   `configure.win` builds the vendored tree with the MSYS Makefiles generator
   and Rtools' own gcc/g++. Two things `configure` didn't need: mingw-w64's
@@ -383,10 +394,34 @@ Current status: **1 NOTE** (installed size / compilation time), no warnings.
 - **CPU by default, GPU opt-in.** Vulkan is tested on Linux; CUDA and Metal are
   wired up but unbuilt for want of hardware. Distributed r-universe binaries
   stay CPU-only, so a GPU build always means a source install.
-- **Diarization is unverified end-to-end.** It is implemented and wired
-  through, but the smallest diarization-capable model is over 1 GB, so no test
-  exercises it.
-- The `transcribe_registry` tibble is 6 curated models. `refresh = TRUE`
+- **Diarization is verified end to end** (2027-01-01, Vulkan on a Radeon
+  8060S). MOSS-Transcribe-Diarize labels speakers on `jfk.wav`.
+  Nemotron-3-Diarization diarizes a 60-minute, 8-person meeting in 32 s on
+  Vulkan (698 s on 4 CPU threads) and finds the 8 speakers. `transcribe_long()`
+  with both takes 277 s for that hour: all 9 chunks OK, 7,243 words, 8 ids.
+  The cheap gated check is whisper-tiny plus Nemotron on `jfk.wav`
+  (`test-long.R`). The hour-long tests need the variables listed above
+  `long_diarize_inputs()`, and the one-pass test there still fails on Vulkan
+  with "out of memory" (the one-tensor KV cache, see `plan.md`).
+- **Long recordings** (`R/long.R`, design in `plan.md`). Two rules differ
+  from the plan, for measured reasons:
+  - Stitching drops a segment of the next chunk only if its *midpoint* lies
+    before the end of the previous chunk's last kept segment. The plan's
+    "starts before" rule lost "not what your country can do for you" with
+    whisper on `jfk.wav` in 4 s chunks, because the models segment the
+    overlap differently.
+  - A chunk that ends with `OUTPUT_REPETITION` / `OUTPUT_TRUNCATED` is halved
+    up to three times (`max_split_depth`), not once. On the meeting, MOSS
+    looped in chunk 7 and again in its first half, and not in its quarters.
+  - A chunk that stopped early closes its last segment at the end of its
+    audio, so that end is synthetic: `stitch_chunks(partial =)` caps it at
+    the cut so it does not hide the next chunk.
+  - `transcribe_run()`'s hints and warnings are off while `the$in_long` is
+    set, so chunk runs do not point at the function running them.
+  - v0.6.0's repetition guard is upstream's (`TRANSCRIBE_NO_REPETITION_GUARD=1`
+    disables it).
+- The `transcribe_registry` tibble is 8 curated models: 6 transcription and 2
+  diarization, told apart by `role`. `refresh = TRUE`
   appends the rest of the `handy-computer` catalogue (~68 total) with `family`,
   `size_mb`, `wer` and `note` as `NA`, and caches the result in `the$registry`
   so appended names become resolvable for download.

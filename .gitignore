@@ -12,6 +12,8 @@ src/transcribe-cpp/install/
 *.Rcheck/
 *.tar.gz
 snowflake.log
-test.mp4
 .Renviron
-GESIS-Imagefilm_en.webm
+local-test-files/
+
+# temporary 
+/transcribe

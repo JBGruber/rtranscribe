@@ -49,6 +49,10 @@ cpp_model_info <- function(model) {
     .Call(`_rtranscribe_cpp_model_info`, model)
 }
 
+cpp_model_roles <- function(model) {
+    .Call(`_rtranscribe_cpp_model_roles`, model)
+}
+
 cpp_model_meta <- function(model, key) {
     .Call(`_rtranscribe_cpp_model_meta`, model, key)
 }
@@ -115,6 +119,18 @@ cpp_stream_state <- function(session) {
 
 cpp_stream_snapshot <- function(session) {
     .Call(`_rtranscribe_cpp_stream_snapshot`, session)
+}
+
+cpp_diarize_info <- function(model) {
+    .Call(`_rtranscribe_cpp_diarize_info`, model)
+}
+
+cpp_diarize_session_init <- function(model, n_threads) {
+    .Call(`_rtranscribe_cpp_diarize_session_init`, model, n_threads)
+}
+
+cpp_diarize_run <- function(session, pcm, interruptible, tick, tick_interval) {
+    .Call(`_rtranscribe_cpp_diarize_run`, session, pcm, interruptible, tick, tick_interval)
 }
 
 cpp_whisper_chunk_traces <- function(session) {

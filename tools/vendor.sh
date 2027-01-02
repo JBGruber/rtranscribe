@@ -21,7 +21,7 @@ trap 'rm -rf "$WORK"' EXIT
 if [ -d "$SRC/.git" ]; then
   mkdir -p "$WORK/repo"
   git -C "$SRC" archive "$REF" | tar -x -C "$WORK/repo"
-  SHA="$(git -C "$SRC" rev-parse "$REF")"
+  SHA="$(git -C "$SRC" rev-parse "$REF^{commit}")"  # the commit, not an annotated tag object
   # Record where the code actually came from, not the local scratch path, so
   # VENDOR stays meaningful to someone else reading it.
   URL="$(git -C "$SRC" remote get-url origin 2>/dev/null || echo "$SRC")"
@@ -49,7 +49,8 @@ cp    "$R/ggml/CMakeLists.txt" "$R/ggml/LICENSE" "$R/ggml/AUTHORS" "$R/ggml/UPST
 cp -R "$R/ggml/cmake"   "$DEST/ggml/cmake"
 cp -R "$R/ggml/include" "$DEST/ggml/include"
 cp    "$R/ggml/src/CMakeLists.txt" "$DEST/ggml/src/"
-for f in "$R"/ggml/src/*.c "$R"/ggml/src/*.cpp "$R"/ggml/src/*.h; do
+# *.in: ggml-version.h.in (since ggml 1.1.0) is configure_file()d at build time.
+for f in "$R"/ggml/src/*.c "$R"/ggml/src/*.cpp "$R"/ggml/src/*.h "$R"/ggml/src/*.in; do
   [ -e "$f" ] && cp "$f" "$DEST/ggml/src/"
 done
 for d in "$R"/ggml/src/ggml-*; do
@@ -71,7 +72,9 @@ cp "$R/LICENSE" "$R/THIRD-PARTY-LICENSES.md" "$DEST/"
 #
 #    Everything else stays out. That includes ggml-sycl and ggml-openvino,
 #    which carry the only Apache-2.0 code in the upstream tree — keeping them
-#    out is what makes the compiled path uniformly MIT (see LICENSE.note).
+#    out is what makes the compiled path uniformly MIT (see LICENSE.note) —
+#    and ggml-hip (ROCm), which would need its own TRANSCRIBE_R_ROCM knob and
+#    a licence check before it could ship.
 for d in "$DEST"/ggml/src/ggml-*; do
   [ -d "$d" ] || continue
   case "$(basename "$d")" in
